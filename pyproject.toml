@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.27", "hatch-vcs"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -40,11 +40,7 @@ Documentation = "https://hyrex.readthedocs.io"
 Issues = "https://github.com/TonyZhou729/HyRex/issues"
 
 [tool.hatch.version]
-source = "vcs"
-
-[tool.hatch.version.raw-options]
-# Untagged builds (TestPyPI dry runs) get X.Y.devN; (Test)PyPI rejects +local versions
-local_scheme = "no-local-version"
+path = "hyrex/version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["hyrex"]

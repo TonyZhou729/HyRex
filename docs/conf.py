@@ -18,7 +18,7 @@ sys.modules['HyRex'] = _h
 project = 'HyRex'
 copyright = '2025, Zilu Zhou, Cara Giovanetti, and Hongwan Liu'
 author = 'Zilu Zhou, Cara Giovanetti, and Hongwan Liu'
-release = '0.0'
+from hyrex.version import __version__ as release
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration

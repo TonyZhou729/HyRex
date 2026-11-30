@@ -164,7 +164,7 @@ class recomb_model(eqx.Module):
         Returns:
         --------
         tuple
-            (xe_full_reion, lna_full, Tm, lna_Tm) - complete ionization history,
+            (xe_full, lna_full, Tm, lna_Tm) - complete ionization history,
             log scale factor, matter temperature, and temperature grid
         """
         return self.get_history(args, rtol, atol, solver, max_steps)
@@ -193,7 +193,7 @@ class recomb_model(eqx.Module):
         Returns:
         --------
         tuple
-            (xe_full_reion, lna_full, Tm, lna_Tm) containing complete ionization
+            (xe_full, lna_full, Tm, lna_Tm) containing complete ionization
             fraction evolution, log scale factor grid, matter temperature, and
             temperature grid
         """
