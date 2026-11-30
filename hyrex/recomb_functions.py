@@ -1,13 +1,11 @@
 import numpy as np
 import jax.numpy as jnp
-from jax import config, devices, device_put
+from jax import config, pure_callback, devices, device_put
 from jax.scipy.ndimage import map_coordinates
-from .cosmology import  TCMB,  me, mu_e, c, hbar, kB, not4
-config.update("jax_enable_x64", True)
-
-
+from . import constants as cnst
 import os
 file_dir = os.path.dirname(__file__)
+config.update("jax_enable_x64", True)
 
 #Tabulated values of effective recombination coefficients to interpolate.
 R_tab     = jnp.array(np.loadtxt(file_dir+"/tabs/R_inf.dat"))
@@ -15,14 +13,10 @@ R_tab     = jnp.array(np.loadtxt(file_dir+"/tabs/R_inf.dat"))
 #Tabulated values of 2s-2p transition rates to interpolate.
 alpha_tab = jnp.array(np.loadtxt(file_dir+"/tabs/Alpha_inf.dat"))
 
-try:
-    gpus = devices('gpu')
-    R_tab = device_put(
-        R_tab, device=gpus[0])
-    alpha_tab = device_put(
-        alpha_tab, device=gpus[0])
-except: 
-    pass
+# pin to CPU
+cpus = devices('cpu')
+R_tab = device_put(R_tab, device=cpus[0])
+alpha_tab = device_put(alpha_tab, device=cpus[0])
 
 # File handling and interpolating related constants.
 # Do not change these unless something about the tabulated files have changed.
@@ -39,21 +33,6 @@ T_RATIO_axis = jnp.linspace(T_RATIO_MIN, T_RATIO_MAX, NTM)
 A2s_table = alpha_tab.reshape((NTR, NTM, 4))
 A2p_table = alpha_tab.reshape((NTR, NTM, 4))
 
-E21          = jnp.float64(10.198714553953742) # Energy difference in n=1, 2 for hydrogen, in eV.
-E31          = jnp.float64(12.087365397278509) # Energy difference in n=1, 3 for hydrogen, in eV.
-E41          = jnp.float64(12.748393192442178) # Energy difference in n=1, 4 for hydrogen, in eV.
-E32          = jnp.float64(1.8886508433247664) # Energy difference in n=2, 3 for hydrogen, in eV.
-E42          = jnp.float64(2.5496786384884356) # Energy difference in n=2, 4 for hydrogen, in eV.
-rydberg      = jnp.float64(13.598286071938324) # Ionization energy of hydrogen, in eV
-lya_eng      = rydberg*3./4.                   # Lyman-alpha transition energy, in eV
-lya_freq     = lya_eng / (2.*jnp.pi*hbar)      # Lyman-alpha transition frequency, in s^{-1}
-
-thomson_xsec = jnp.float64(6.652458734e-25)    # Thomson cross section, in cm^2
-stef_bolt    = jnp.pi**2 / (60.*hbar**3*c**2)  # Stefan-Boltzmann constant, eV^{-3} cm^{-2} s^{-1}
-
-R2s1s        = jnp.float64(8.2206)             # 2s to 1s transition rate, in s^{-1}
-
-
 def alpha_H(Tm):
     """
     Case-B recombination coefficient for hydrogen.
@@ -62,19 +41,19 @@ def alpha_H(Tm):
 
     WARNING: Assumes input Tm to be in eV.
     
-    Parameters:
-    -----------
+    Parameters
+    ----------
     Tm : float
         Matter temperature.
 
-    Returns:
-    --------
+    Returns
+    -------
     alpha_H : float
         Case B recombination coefficient for hydrogen at given matter temperature.        
     """
     fudge_factor = 1.0 # Recommended by arXiv:1011.3758
 
-    T_in_K = Tm / kB # Convert matter temperature to Kelvin
+    T_in_K = Tm / cnst.kB # Convert matter temperature to Kelvin
 
     # Compute the coefficient in cm^3/s
     alpha_H = fudge_factor * 4.309e-13 * (1.0e-4 * T_in_K)**(-0.6166) \
@@ -88,34 +67,34 @@ def beta_H(TCMB):
 
     Dimensions: s^{-1}
 
-    WARNING: Assumes input TCMB to be in eV.
+    WARNING: Assumes input TCMB to be in eV. 
     
-    Parameters:
-    -----------
+    Parameters
+    ----------
     TCMB : float
         CMB temperature.
 
-    Returns:
-    --------
+    Returns
+    -------
     beta_H : float
         Case B photoionization coefficient for hydrogen at given CMB (radiation) temperature.        
     """
 
     # Electron de Broglie wavelength at given CMB temperature, in cm (keep in mind h=2pi*hbar)
-    lambda_dB = 2.*jnp.pi*hbar*c / jnp.sqrt(2.*jnp.pi*mu_e*TCMB)
+    lambda_dB = 2.*jnp.pi*cnst.hbar*cnst.c / jnp.sqrt(2.*jnp.pi*cnst.mu_e*TCMB)
 
-    beta_H = (1./lambda_dB)**3 * jnp.exp(-rydberg/4./TCMB) * alpha_H(TCMB) / 4.
+    beta_H = (1./lambda_dB)**3 * jnp.exp(-cnst.rydberg/4./TCMB) * alpha_H(TCMB) / 4.
 
     return beta_H
 
-def peebles_C(z, xHII, H, nH):
+def peebles_C(z, xHII, H, nH, args):
     """
     Peebles C factor, probability for an n=2 hydrogen atom to reach the ground state before becoming photoionized, a function of redshift and ionized proton fraction.
-    
+
     Dimensions: None
 
-    Parameters:
-    -----------
+    Parameters
+    ----------
     z : float/jnp.array
         Requested redshift(s).
     xHII : float
@@ -124,24 +103,26 @@ def peebles_C(z, xHII, H, nH):
         Value(s) of Hubble at given redshift(s).
     nH : float/jnp.array
         Value(s) of hydrogen number density at given redshift(s)
+    args : tuple
+        (recomb_inputs, params) — recombination input arrays and
+        cosmological parameters.
 
-    Returns:
-    --------
+    Returns
+    -------
     C : float/jnp.array
         Peebles C factor.
     """
-
+    recomb_inputs, params = args
     # (2p to 1s rate) x (1 - xHII), in s^{-1}
-    rate_2p1s_times_x1s = 8*jnp.pi*H / (3 * (nH*(c/lya_freq)**3))
+    rate_2p1s_times_x1s = 8*jnp.pi*H / (3 * (nH*(cnst.c/cnst.lya_freq)**3))
 
     # s^{-1}
-    rate_exc = 3. * rate_2p1s_times_x1s/4. + (1.-xHII) * R2s1s/4.
-    
+    rate_exc = 3. * rate_2p1s_times_x1s/4. + (1.-xHII) * cnst.R2s1s/4.
+
     # Ionization rate, in s^{-1}
-    rate_ion = (1-xHII) * beta_H(TCMB(z))
+    rate_ion = (1-xHII) * beta_H( recomb_inputs.TCMB( jnp.log(1/(1+z)) ) )
 
     return rate_exc / (rate_exc + rate_ion)
-
 
 def Gamma_compton(xe, TCMB, YHe):
     """
@@ -149,26 +130,26 @@ def Gamma_compton(xe, TCMB, YHe):
 
     Dimensions: s^{-1}
 
-    Parameters:
-    -----------
+    Parameters
+    ----------
     xe : float
-        Free electron fraction.
+        Electron fraction.
     TCMB : float
         CMB temperature, in eV.
     YHe : float
-        Helium mass fraction.
-
-    Returns:
-    --------
+        Helium mass fraction. 
+    
+    Returns
+    -------
     GammaC : float
         The Compton scattering rate
     """
     # Helium to Hydrogen number density ratio. Here we assumed that all Helium are Helium-4.
     # 1) n_H = (1-YHe)*n_b
     # 2) n_He = (YHe/4)*n_b
-    FHe = YHe/not4/(1-YHe)
+    FHe = YHe * cnst.mH/cnst.mHe/(1-YHe)
    
-    GammaC = xe / (1.+FHe+xe) * 8.*thomson_xsec*(4.*stef_bolt)*TCMB**4 / (3.*me)
+    GammaC = xe / (1.+FHe+xe) * 8.*cnst.thomson_xsec*(4.*cnst.stef_bolt)*TCMB**4 / (3.*cnst.me)
     return GammaC
 
 def xe_Saha(TCMB, nH):
@@ -176,38 +157,41 @@ def xe_Saha(TCMB, nH):
     Computes the free electron fraction in the Saha equilibrium approximation, valid
     at early times when matter and photons are in Chemical Equilibrium.
 
-    Parameters:
-    -----------
+    Parameters
+    ----------
     TCMB : float
         CMB temperature, in eV
     nH : float
         Current Hydrogen number density, in cm^{-3}
 
-    Returns:
-    --------
+    Returns
+    -------
     xe_saha : float
         Saha equilibrium prediction of free electron fraction.
+
     s : float
         xe_saha^2/(1-xe_saha)
     """
-    ge = (2.*jnp.pi*mu_e*TCMB)**(3./2.) / (2.*jnp.pi*hbar*c)**3. / nH
-    s = ge * jnp.exp(-rydberg/TCMB)
+    ge = (2.*jnp.pi*cnst.mu_e*TCMB)**(3./2.) / (2.*jnp.pi*cnst.hbar*cnst.c)**3. / nH
+    s = ge * jnp.exp(-cnst.rydberg/TCMB)
     xe_saha = (jnp.sqrt(s**2.+4.*s) - s) / 2.
     return xe_saha, s
 
 def effective_coefficients(TCMB, Tm, H, nH, x1s):
     """
-    Computes the effective coefficients for, Case-B recombination (A2s, A2p), Case-B photoionization (B2s, B2p), 
-    and Generalized Peebles factors (C2s, C2p) in the effetive four-level-atom strategy outlined by
-    arXiv:1011.3758.
+    Computes the effective coefficients for
+        Case-B recombination (A2s, A2p)
+        Case-B photoionization (B2s, B2p)
+        Generalized Peebles factors (C2s, C2p)
+    in the effetive four-level-atom strategy outlined by arXiv:1011.3758.
 
     Dimensions:
-    A2s, A2p : cm^3 s^{-1}
-    B2s, B2p : s^{-1}
-    C2s, C2p : None
+        A2s, A2p : cm^3 s^{-1}
+        B2s, B2p : s^{-1}
+        C2s, C2p : None
 
-    Parameters:
-    -----------
+    Parameters
+    ----------
     TCMB : float
         Current CMB temperature, in eV.
     Tm : float
@@ -217,15 +201,14 @@ def effective_coefficients(TCMB, Tm, H, nH, x1s):
     nH : float
         Current proton (free+bound) number density, in cm^{-3}.
     x1s : float
-        Fraction of proton in the 1s bound state.
+        Fraction of proton in the 1s bound state.    
 
-    Returns:
-    --------
+    Returns
+    -------
     coefficients : tuple (float, float, float, float, float, float, float, float)
-        A tuple of the six relevant effective coefficients for the four-level-atom.
+        A tuple of the six relevant effective coefficients for the four-level-atom. 
     """
-
-    # """ Step 0: Set up interpolation environment. """
+    """ Step 0: Set up interpolation environment. """
 
     # Determine which columns of alpha_tab to use based on TCMB, Tm
     # Always take the smaller of the two in numerator, such that ratio is < 1.
@@ -244,32 +227,32 @@ def effective_coefficients(TCMB, Tm, H, nH, x1s):
     TCMB_index = jnp.interp(jnp.log(TCMB), TR_axis, jnp.arange(TR_axis.size))
     T_RATIO_index = jnp.interp(T_RATIO_now, T_RATIO_axis, jnp.arange(T_RATIO_axis.size))
     
-    # """ Step 1: Obtain recombination coefficients A2s, A2p by interpolating tabulated alpha. """    
+    """ Step 1: Obtain recombination coefficients A2s, A2p by interpolating tabulated alpha. """    
     A2s = jnp.exp(map_coordinates(jnp.log(A2s_table[:, :, A2s_column]), [TCMB_index, T_RATIO_index], order=1))
     A2p = jnp.exp(map_coordinates(jnp.log(A2p_table[:, :, A2p_column]), [TCMB_index, T_RATIO_index], order=1))
 
-    # """ Step 2: Obtain photoionization coefficients B2s, B2p from A2s, A2p via detailed balance. """
+    """ Step 2: Obtain photoionization coefficients B2s, B2p from A2s, A2p via detailed balance. """
     # See equation (22) of arXiv:1006.1355 for detail. 
     # nl state energy -EI/n^2, where EI is the hydrogen ionization energy, for n=2.
-    E2 = -rydberg / 4.
+    E2 = -cnst.rydberg / 4.
     # equation (C7) of arXiv:1006.1355, times c^3, dimensions of cm^3
-    q = (2*jnp.pi*mu_e*TCMB / (2*jnp.pi*hbar)**2)**(3/2) / c**3
+    q = (2*jnp.pi*cnst.mu_e*TCMB / (2*jnp.pi*cnst.hbar)**2)**(3/2) / cnst.c**3
     
     B2s = jnp.exp(E2/TCMB) * q * jnp.exp(map_coordinates(jnp.log(A2s_table[:, :, A2s_column]), [TCMB_index, NTM-1], order=1))
     B2p = (1./3.)*jnp.exp(E2/TCMB) * q * jnp.exp(map_coordinates(jnp.log(A2p_table[:, :, A2p_column]), [TCMB_index, NTM-1], order=1))
 
-    # """ Step 3: Obtain 2p->2s transition rate by interpolating tabulated R, and 2s->2p rate via detailed balance. """ 
+    """ Step 3: Obtain 2p->2s transition rate by interpolating tabulated R, and 2s->2p rate via detailed balance. """ 
     R2p2s = jnp.exp(jnp.interp(jnp.log(TCMB), TR_axis, jnp.log(R_tab)))
     R2s2p = 3.*R2p2s # See equation (21) of arXiv:1006.1355
     
-    # """ Step 4: Obtain generalized Peebles C factors for 2s, 2p states """    
+    """ Step 4: Obtain generalized Peebles C factors for 2s, 2p states """    
     # Rate of escape of lyman-alpha photons, multiplied by the bound proton fraction to regulate possible divergence.
-    R_Lya_times_x1s = 8.*jnp.pi*H / (3.*nH*(c/lya_freq)**3) 
-    Gamma2s = B2s + R2s2p + R2s1s # Inverse lifetime of 2s state
+    R_Lya_times_x1s = 8.*jnp.pi*H / (3.*nH*(cnst.c/cnst.lya_freq)**3) 
+    Gamma2s = B2s + R2s2p + cnst.R2s1s # Inverse lifetime of 2s state
     Gamma2p_times_x1s = (B2p + R2p2s)*x1s + R_Lya_times_x1s # Inverse lifetime of 2p state, with x1s factor.
-    C2s = (R2s1s + R2s2p*R_Lya_times_x1s/Gamma2p_times_x1s) \
+    C2s = (cnst.R2s1s + R2s2p*R_Lya_times_x1s/Gamma2p_times_x1s) \
         / (Gamma2s - x1s*R2s2p*R2p2s/Gamma2p_times_x1s)
-    C2p = (R_Lya_times_x1s + x1s*R2p2s*R2s1s/Gamma2s) \
+    C2p = (R_Lya_times_x1s + x1s*R2p2s*cnst.R2s1s/Gamma2s) \
         / (Gamma2p_times_x1s - x1s*R2p2s*R2s2p/Gamma2s)
     
     return jnp.array([A2s, A2p, B2s, B2p, C2s, C2p, R2p2s, R2s2p])

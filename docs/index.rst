@@ -12,7 +12,11 @@ for the CMB such as `ABCMB <https://abcmb.readthedocs.io/en/latest/>`_, but can 
 
 Installation
 ------------
-To download and install HyRex, please visit our `GitHub <https://github.com/TonyZhou729/HyRex>`_.  There you will find detailed instructions for installing HyRex and its dependencies.
+HyRex is on PyPI as ``hyrexy`` and is imported as ``hyrex``::
+
+   pip install hyrexy
+
+See our `GitHub <https://github.com/TonyZhou729/HyRex>`_ for more detailed instructions.
 
 Examples
 --------

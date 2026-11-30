@@ -1,7 +1,11 @@
+# Keep in sync with pyproject.toml
+diffrax==0.7.1
+equinox>=0.12.0
+jax>=0.4.38
+jaxlib>=0.4.38
 numpy
-scipy
+optimistix==0.0.11
+
+# Example notebook only
 matplotlib
-jax
-jaxlib
-diffrax
-equinox
+scipy

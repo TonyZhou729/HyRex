@@ -1,18 +1,19 @@
+"""
+Flat LCDM background for running HyRex as a standalone code.
+
+``recomb_model`` takes pre-tabulated background quantities (a
+``RecombInputs`` object) together with a parameter dictionary, which is how
+a Boltzmann solver such as ABCMB drives it.  This module builds those inputs
+from a handful of LCDM parameters.
+"""
+
 from jax import config
 import jax.numpy as jnp
-config.update("jax_enable_x64", True)
 
-c           = jnp.float64(29979245800.)           # Speed of light in cm s^{-1}
-hbar        = jnp.float64(6.582119569509e-16)     # hbar in eV s
-G           = jnp.float64(1.18980205e-40)         # Newton's gravitational constant (G/c^2), in cm^3 eV^{-1} s^{-2}
-kB          = jnp.float64(8.617343e-5)            # Boltzmann constant in eV / K
-mp          = jnp.float64(0.938271999e+09)        # Proton rest mass, in eV
-me          = jnp.float64(510998.9461)            # Electron rest mass, in eV
-TCMB_today  = jnp.float64(2.34865418e-4)          # CMB temperature today in eV.
-conv_factor = jnp.float64(3.2407792894443648e-18) # (100 km/s/Mpc) in units of s^{-1}
-mH          = mp+me+13.598286071938324            # Neutral hydrogen atom rest mass, in eV
-mu_e        = mp*me/mH                            # Reduced mass of proton-electron system, in eV
-not4        = 3.97153                             # mHe/mH
+from .constants import c, hbar, G, TCMB_today, conv_factor, mH
+from .hyrex import RecombInputs
+
+config.update("jax_enable_x64", True)
 
 def a(z):
     """
@@ -50,7 +51,7 @@ def omega_rad0(Neff=3.044):
     """
     # CMB photon energy density, in eV cm^{-3}
     rho_g0 = jnp.pi**2/15./hbar**3/c**3 * TCMB_today**4
-    
+
     # Neutrino energy density today
     rho_nu0 = Neff*(7./8. * (4./11.)**(4./3.)) * rho_g0
 
@@ -82,19 +83,19 @@ def Hubble(z, h, omega_b, omega_cdm, omega_rad):
         Cosmological parameter, cold dark matter density fraction today.
     omega_rad : float
         Cosmological parameter, radiation density fraction today.
-    
+
     Returns
     -------
     H : float/jnp.array
         Hubble parameter at requested redshifts, in s^{-1}.
     """
-    
+
     # Total matter density (same redshift for both)
     omega_m = omega_b + omega_cdm
 
     # Dark energy density
     omega_Lambda = h**2 - omega_m - omega_rad
-    
+
     # Friedmann's equation
     H = conv_factor*jnp.sqrt(omega_rad/a(z)**4 + omega_m/a(z)**3 + omega_Lambda)
 
@@ -103,7 +104,7 @@ def Hubble(z, h, omega_b, omega_cdm, omega_rad):
 def nH(z, omega_b, YHe):
     """
     Computes the total hydrogen number density at redshift z.
-    
+
     Dimensions: cm^{-3}
 
     Parameters
@@ -140,3 +141,44 @@ def TCMB(z):
     """
     return TCMB_today / a(z)
 
+def recomb_args(RecModel, h, omega_b, omega_cdm, Neff, YHe):
+    """
+    Build the ``(recomb_inputs, params)`` argument of ``recomb_model``
+    for a flat LCDM cosmology.
+
+    Parameters
+    ----------
+    RecModel : hyrex.recomb_model
+        Recombination model; its ``lna_axis_full`` sets the sampling grid.
+    h : float
+        Cosmological parameter, reduced Hubble parameter today defined as H0 / (100 km/s/Mpc)
+    omega_b : float
+        Cosmological parameter, baryon density fraction today.
+    omega_cdm : float
+        Cosmological parameter, cold dark matter density fraction today.
+    Neff : float
+        Cosmological parameter, effective number of neutrino species.
+    YHe : float
+        Helium mass fraction.
+
+    Returns
+    -------
+    tuple
+        (recomb_inputs, params), to be passed directly to ``RecModel``.
+    """
+    lna = RecModel.lna_axis_full
+    z = jnp.exp(-lna) - 1.
+
+    recomb_inputs = RecombInputs(
+        lna_grid = lna,
+        TCMB_arr = TCMB(z),
+        nH_arr   = nH(z, omega_b, YHe),
+        H_arr    = Hubble(z, h, omega_b, omega_cdm, omega_rad0(Neff)),
+    )
+    params = {
+        'omega_b'  : jnp.asarray(omega_b, dtype=jnp.float64),
+        'omega_cb' : jnp.asarray(omega_b + omega_cdm, dtype=jnp.float64),
+        'Neff'     : jnp.asarray(Neff, dtype=jnp.float64),
+        'YHe'      : jnp.asarray(YHe, dtype=jnp.float64),
+    }
+    return recomb_inputs, params

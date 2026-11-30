@@ -6,8 +6,7 @@ import equinox as eqx
 
 from diffrax import diffeqsolve, SaveAt, ODETerm, Tsit5, Kvaerno3, PIDController, ForwardMode, Event
 
-from . import cosmology
-from .cosmology import mH, c, hbar, kB
+from . import constants as cnst
 from . import recomb_functions
 from .array_with_padding import array_with_padding
 config.update("jax_enable_x64", True)
@@ -22,25 +21,6 @@ class hydrogen_model(eqx.Module):
     Computes hydrogen ionization fraction evolution through multiple phases:
     Saha equilibrium, post-Saha expansion, HYREC-2 EMLA with two-photon processes,
     and late-time EMLA-only evolution.
-
-    Attributes:
-    -----------
-    integration_spacing : float
-        Step size in log scale factor for integration
-    swift : array
-        Tabulated SWIFT correction function for recombination rates
-    concrete_axis_size : array
-        Pre-allocated array for post-Saha phase integration
-    xe_4He : array
-        Helium ionization fraction from previous calculation
-    lna_4He : array
-        Log scale factor grid from helium recombination
-    last_4He_lna : float
-        Final log scale factor from helium phase
-    twog_redshift : float
-        Redshift at which two-photon processes become negligible
-    lna_end : float
-        Final log scale factor for hydrogen evolution
 
     Methods:
     --------
@@ -62,14 +42,15 @@ class hydrogen_model(eqx.Module):
 
     xe_4He : jnp.array
     lna_4He : jnp.array
-    
 
     last_4He_lna : jnp.float64
     twog_redshift : jnp.float64
 
     lna_end : jnp.float64
 
-    def __init__(self,xe_4He,lna_4He,lna_end,last_4He_lna,twog_redshift,integration_spacing = 5.0e-4, Nsteps=800,swift = jnp.array(np.loadtxt(file_dir+"/tabs/fit_swift.dat"))):
+    adjoint : "diffrax.adjoint" = eqx.field(static=True)
+
+    def __init__(self, xe_4He, lna_4He, lna_end, last_4He_lna, twog_redshift, integration_spacing = 5.0e-4, Nsteps=800, swift = jnp.array(np.loadtxt(file_dir+"/tabs/fit_swift.dat")), adjoint = ForwardMode):
         """
         Initialize hydrogen recombination model.
 
@@ -89,6 +70,9 @@ class hydrogen_model(eqx.Module):
             Maximum number of integration steps (default: 800)
         swift : array, optional
             SWIFT correction function tabulation
+        adjoint : diffrax.adjoint
+            Adjoint mode for diffrax solves (static field).  Defaults
+            to ForwardMode.
         """
         self.integration_spacing = integration_spacing
         self.swift = swift
@@ -103,23 +87,17 @@ class hydrogen_model(eqx.Module):
 
         self.last_4He_lna = last_4He_lna
         self.twog_redshift = twog_redshift
+        self.adjoint = adjoint
 
-    def __call__(self, h, omega_b, omega_cdm, Neff, YHe, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def __call__(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
         """
         Compute hydrogen recombination history.
 
         Parameters:
         -----------
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         rtol : float, optional
             Relative tolerance for ODE solver (default: 1e-6)
         atol : float, optional
@@ -135,28 +113,21 @@ class hydrogen_model(eqx.Module):
             (xe_full, lna_full, Tm, lna_Tm) - ionization fraction, log scale factor,
             matter temperature, and temperature grid
         """
-        return self.get_hydrogen_history(h, omega_b, omega_cdm, Neff, YHe, rtol, atol, solver, max_steps)
+        return self.get_hydrogen_history(args, rtol, atol, solver, max_steps)
     
-    def get_hydrogen_history(self, h, omega_b, omega_cdm, Neff, YHe, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def get_hydrogen_history(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
         """
         Compute complete hydrogen recombination history through all phases.
 
-        Sequentially computes hydrogen ionization fraction through post-Saha 
-        expansion, HYREC-2 EMLA with two-photon processes, and late-time 
+        Sequentially computes hydrogen ionization fraction through post-Saha
+        expansion, HYREC-2 EMLA with two-photon processes, and late-time
         EMLA-only evolution phases.
 
         Parameters:
         -----------
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         rtol : float, optional
             Relative tolerance for ODE solver (default: 1e-6)
         atol : float, optional
@@ -177,28 +148,22 @@ class hydrogen_model(eqx.Module):
         ################## move to H ################## 
 
         ### POST SAHA EXPANSION PHASE ###
-        xe_output_post, lna_output_post = self.post_Saha_expansion(self.last_4He_lna+self.integration_spacing, 
-                                                                   h, omega_b, omega_cdm, Neff, YHe)
-        
+        xe_output_post, lna_output_post = self.post_Saha_expansion(self.last_4He_lna+self.integration_spacing, args)
+
         xe_4He_and_post = self.xe_4He.concat(array_with_padding(xe_output_post))
         lna_4He_and_post = self.lna_4He.concat(array_with_padding(lna_output_post))
 
         ### END OF POST SAHA EXPANSION PHASE ###
 
         ### HYREC2 EMLA + FULL TWO PHOTON PHASE ###
-
-        xe_output_2g, lna_output_2g = self.solve_emla_twophoton(lna_4He_and_post.lastval, -jnp.log(self.twog_redshift), 
-                                                                xe_4He_and_post.lastval, h, omega_b, omega_cdm, Neff, YHe, 
-                                                                rtol, atol, solver, max_steps)
+        xe_output_2g, lna_output_2g = self.solve_emla_twophoton(lna_4He_and_post.lastval, -jnp.log(self.twog_redshift), xe_4He_and_post.lastval, args, rtol, atol, solver, max_steps)
 
         xe_4He_post_2g = xe_4He_and_post.concat(array_with_padding(xe_output_2g))
         lna_4He_post_2g = lna_4He_and_post.concat(array_with_padding(lna_output_2g))
         ### END HYREC2 EMLA + FULL TWO PHOTON PHASE ###
 
         ### HYREC2 EMLA ONLY PHASE ###
-        # do not input max_steps
-        xe_output_late, Tm_output_late, lna_output_late = self.solve_emla(lna_4He_post_2g.lastval, xe_4He_post_2g.lastval, 
-                                                                          h, omega_b, omega_cdm, Neff, YHe, rtol, atol, solver)
+        xe_output_late, Tm_output_late, lna_output_late = self.solve_emla(lna_4He_post_2g.lastval, xe_4He_post_2g.lastval, args, rtol, atol, solver)
 
         lna_Tm = array_with_padding(lna_output_late)
         Tm = array_with_padding(Tm_output_late)
@@ -208,9 +173,9 @@ class hydrogen_model(eqx.Module):
         ### END OF HYREC2 EMLA ONLY PHASE ###
 
         ### Begin TLA phase ###
-        xe_output_TLA, Tm_output_TLA, lna_output_TLA = self.solve_TLA(lna_4He_post_2g_late.lastval, 
+        xe_output_TLA, Tm_output_TLA, lna_output_TLA = self.solve_TLA(lna_Tm.lastval,
                                                                       xe_4He_post_2g_late.lastval, Tm.lastval, 
-                                                                      h, omega_b, omega_cdm, Neff, YHe)
+                                                                      args)
 
         xe_all = xe_4He_post_2g_late.concat(array_with_padding(xe_output_TLA))
         lna_all = lna_4He_post_2g_late.concat(array_with_padding(lna_output_TLA))
@@ -221,7 +186,8 @@ class hydrogen_model(eqx.Module):
         return (xe_all, lna_all, Tm_all, lna_Tm_all)
 
 
-    def post_Saha_expansion(self, starting_lna, h, omega_b, omega_cdm, Neff, YHe, threshold=1e-5):
+
+    def post_Saha_expansion(self, starting_lna, args, threshold=1e-5):
         """
         Compute post-Saha expansion phase with two-photon corrections.
 
@@ -233,16 +199,9 @@ class hydrogen_model(eqx.Module):
         -----------
         starting_lna : float
             Initial log scale factor
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         threshold : float, optional
             Threshold for deviation from Saha (default: 1e-5)
 
@@ -251,19 +210,16 @@ class hydrogen_model(eqx.Module):
         tuple
             (xe_output, lna_output) - ionization fraction and log scale factor arrays
         """
-        # Calculate omega_rad today using input Neff.
-        omega_rad = cosmology.omega_rad0(Neff)  
-
+        recomb_inputs, params = args
         # Initial conditions
-        z0_local = jnp.exp(-starting_lna) - 1.
-        TCMB = cosmology.TCMB(z0_local)
-        nH = cosmology.nH(z0_local, omega_b, YHe)
-        xe0, _ = recomb_functions.xe_Saha(TCMB, nH)  # Assume initially in Saha equilibrium
+        TCMB = recomb_inputs.TCMB(starting_lna)
+        nH = recomb_inputs.nH(starting_lna)
+        xe0, _ = recomb_functions.xe_Saha(TCMB, nH)  # Saha equilibrium is our intial condition
 
         # Pre-allocate xe_output 
         xe_output = jnp.ones_like(self.concrete_axis_size)*jnp.inf
         lna_output = jnp.ones_like(self.concrete_axis_size)*jnp.inf
-        iz = 0
+        iz = int(0)
         xe = xe0
         stop = False
 
@@ -271,16 +227,15 @@ class hydrogen_model(eqx.Module):
             xe_output, lna_output, xe, iz, stop = carry
 
             lna = starting_lna + iz*self.integration_spacing
-            z = jnp.exp(-lna) - 1.
 
             # Cosmological parameters
-            TCMB = cosmology.TCMB(z)
-            nH = cosmology.nH(z, omega_b, YHe)
-            H = cosmology.Hubble(z, h, omega_b, omega_cdm, omega_rad)
+            TCMB = recomb_inputs.TCMB(lna)
+            nH = recomb_inputs.nH(lna)
+            H = recomb_inputs.H(lna)
 
             # Saha equilibrium for xe
             xe_Saha, s = recomb_functions.xe_Saha(TCMB, nH)
-            dxe_Saha_dlna = -(recomb_functions.rydberg / TCMB - 3./2.) * xe_Saha**2 / (2. * xe_Saha + s)
+            dxe_Saha_dlna = -(cnst.rydberg / TCMB - 3./2.) * xe_Saha**2 / (2. * xe_Saha + s)
 
             # Compute xe using two-photon processes
             grad_dxedlna_func = grad(self.dxe_dlna_twophoton, argnums=0)
@@ -307,15 +262,19 @@ class hydrogen_model(eqx.Module):
         # Initial state: (xe_output, xe, iz, stop flag)
         initial_state = (xe_output, lna_output, xe, iz, stop)
 
-        # Run the while loop until the stop condition is met
-        final_state = lax.while_loop(stop_condition, compute_xe, initial_state)
+        # kind argument is selected based on adjoint to enable the corresponding autodifferentiation. 
+        final_state = eqx.internal.while_loop(
+            stop_condition, compute_xe, initial_state,
+            max_steps=self.concrete_axis_size.size,
+            kind='lax' if self.adjoint is ForwardMode else 'checkpointed',
+        )
 
         # Unpack the final state
         xe_output_final, lna_output_final, _, _, _ = final_state
 
         # Return the electron fraction array and the stopping `lna` value
         return xe_output_final, lna_output_final
-    
+
     def xe_derivative_twophoton(self, lna, xe, args):
         """
         Compute ionization fraction derivative including two-photon processes.
@@ -330,34 +289,30 @@ class hydrogen_model(eqx.Module):
         xe : float
             Current ionization fraction
         args : tuple
-            h, omega_b, omega_cdm, Neff, YHe; the Hubble parameter,
-            the baryon denisty Omega_b h^2, the CDM density Omega_cdm h^2, 
-            the effecgive number of neutrinos, and the helium fraction
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
 
         Returns:
         --------
         float
             Time derivative dxe/dlna (units: dimensionless)
         """
-        h, omega_b, omega_cdm, Neff, YHe = args
-        omega_rad = cosmology.omega_rad0(Neff)
+        recomb_inputs, params = args
     
-        z = 1. / jnp.exp(lna) - 1.
         x1s = 1. - xe                # fraction of neutral hydrogen
-        TCMB = cosmology.TCMB(z)     # eV
-        nH = cosmology.nH(z, omega_b, YHe)  # hydrogen number density, 1/cm^3
-        H = cosmology.Hubble(z, h, omega_b, omega_cdm, omega_rad)  # Hubble parameter, 1/s
-        GammaC = recomb_functions.Gamma_compton(xe, TCMB, YHe)  # Compton scattering rate, 1/s
+        TCMB = recomb_inputs.TCMB(lna)          # eV
+        nH = recomb_inputs.nH(lna)              # hydrogen number density, 1/cm^3
+        H = recomb_inputs.H(lna)                # Hubble parameter, 1/s
+        GammaC = recomb_functions.Gamma_compton(xe, TCMB, params['YHe'])  # Compton scattering rate, 1/s
 
         Tm = TCMB * (1.-H/GammaC)
 
-        Delta = self.get_current_correction_func(TCMB, omega_b, omega_cdm, YHe, Neff)
+        Delta = self.get_current_correction_func(TCMB, args)
         dxedlna = self.dxe_dlna_twophoton(xe, TCMB, Tm, H, nH, Delta)
 
         return dxedlna
 
-
-    def solve_emla_twophoton(self, lna_axis_init, lna_axis_final, xe0, h, omega_b, omega_cdm, Neff, YHe, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def solve_emla_twophoton(self, lna_axis_init, lna_axis_final, xe0, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=4096):
         """
         Solve HYREC-2 EMLA evolution with two-photon processes.
 
@@ -372,16 +327,9 @@ class hydrogen_model(eqx.Module):
             Final log scale factor
         xe0 : float
             Initial ionization fraction
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         rtol : float, optional
             Relative tolerance (default: 1e-6)
         atol : float, optional
@@ -389,15 +337,17 @@ class hydrogen_model(eqx.Module):
         solver : diffrax.Solver, optional
             ODE solver (default: Kvaerno3())
         max_steps : int, optional
-            Maximum steps (default: 1024)
+            Maximum steps (default: 4096)
 
         Returns:
         --------
         tuple
             (xe_output, lna_output) - ionization fraction and log scale factor arrays
         """
+        recomb_inputs, params = args
+
         # Initial conditions
-        TCMB_init = cosmology.TCMB(jnp.exp(-lna_axis_init ) - 1.)  # Initial CMB temperature
+        TCMB_init = recomb_inputs.TCMB(lna_axis_init)  # Initial CMB temperature
         initial_state = xe0
         term = ODETerm(self.xe_derivative_twophoton)
 
@@ -405,30 +355,32 @@ class hydrogen_model(eqx.Module):
         # t1 = lna_axis_final
         t1 = jnp.inf
 
+
         # don't want to double count the boundary lna, so start saving after one step
         t_arr = jnp.linspace(t0+self.integration_spacing, t0+2*max_steps*self.integration_spacing, 2*max_steps)
 
-        save_at = SaveAt(ts=t_arr) 
-        adjoint=ForwardMode()
+        save_at = SaveAt(ts=t_arr)
+        adjoint=self.adjoint()
 
         def lna_check(t, y, args, **kwargs):
             return t > lna_axis_final
 
+        event = Event(lna_check)
+
+        # use diffrax default max_steps of 4096
         sol = diffeqsolve(
             term, solver, t0=t0, t1=t1, dt0=1e-3, 
             y0=initial_state, 
-            args=(h, omega_b, omega_cdm, Neff, YHe),
-            stepsize_controller=PIDController(rtol, atol), saveat=save_at,
-            event=Event(lna_check),
+            args=args,
+            stepsize_controller=PIDController(rtol, atol),saveat=save_at,
+            event = event,
             adjoint=adjoint
         )
-
+        
         xe_output = sol.ys
         lna_output = sol.ts
 
-
         return xe_output, lna_output
-
 
     def xe_tm_derivative(self, lna, state, args):
         """
@@ -444,9 +396,8 @@ class hydrogen_model(eqx.Module):
         state : array
             Current state [xe, Tm]
         args : tuple
-            h, omega_b, omega_cdm, Neff, YHe; the Hubble parameter,
-            the baryon denisty Omega_b h^2, the CDM density Omega_cdm h^2, 
-            the effecgive number of neutrinos, and the helium fraction
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
 
         Returns:
         --------
@@ -454,14 +405,12 @@ class hydrogen_model(eqx.Module):
             Time derivatives [dxe/dlna, dTm/dlna] (units: dimensionless, eV)
         """
         xe, Tm = state
-        h, omega_b, omega_cdm, Neff, YHe = args
-        omega_rad = cosmology.omega_rad0(Neff)
+        recomb_inputs, params = args
         
-        z = 1. / jnp.exp(lna) - 1.   # redshift z
-        TCMB = cosmology.TCMB(z)      # eV
-        nH = cosmology.nH(z, omega_b, YHe)  # hydrogen number density, 1/cm^3
-        H = cosmology.Hubble(z, h, omega_b, omega_cdm, omega_rad)  # Hubble parameter, 1/s
-        GammaC = recomb_functions.Gamma_compton(xe, TCMB, YHe)  # Compton scattering rate, 1/s
+        TCMB = recomb_inputs.TCMB(lna)          # eV
+        nH = recomb_inputs.nH(lna)              # hydrogen number density, 1/cm^3
+        H = recomb_inputs.H(lna)                # Hubble parameter, 1/s
+        GammaC = recomb_functions.Gamma_compton(xe, TCMB, params['YHe'])  # Compton scattering rate, 1/s
 
         Delta = 0.0
         dxedlna = self.dxe_dlna_twophoton(xe, TCMB, Tm, H, nH, Delta)
@@ -469,7 +418,7 @@ class hydrogen_model(eqx.Module):
 
         return jnp.array([dxedlna, dTmdlna])
 
-    def solve_emla(self, lna0, xe0, h, omega_b, omega_cdm, Neff, YHe,rtol=1e-7, atol=1e-9,solver=Tsit5(),max_steps=4096):
+    def solve_emla(self, lna0, xe0, args, rtol=1e-7,atol=1e-9,solver=Tsit5(),max_steps=4096):
         """
         Solve late-time EMLA evolution without two-photon processes.
 
@@ -482,16 +431,9 @@ class hydrogen_model(eqx.Module):
             Log scale factor at which initial xe is given
         xe0 : float
             Initial ionization fraction
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         rtol : float, optional
             Relative tolerance (default: 1e-7)
         atol : float, optional
@@ -504,55 +446,53 @@ class hydrogen_model(eqx.Module):
         Returns:
         --------
         tuple
-            (xe_output, Tm_output, lna_output) - ionization fraction, matter temperature, 
+            (xe_output, Tm_output, lna_output) - ionization fraction, matter temperature,
             and lna arrays
         """
-
-        omega_rad = cosmology.omega_rad0(Neff)
-
+        # Initial conditions
         t0 = lna0
         t1 = jnp.inf 
+
+        recomb_inputs, params = args
 
         # need to go at least twice max_steps to make sure we catch the t1 we actually want
         t_arr = jnp.linspace(t0+self.integration_spacing, t0+2*max_steps*self.integration_spacing, 2*max_steps)
 
         save_at = SaveAt(ts=t_arr) 
-
-        TCMB_init = cosmology.TCMB(jnp.exp(-t0) - 1.) 
-
-        Tm0 = TCMB_init * (1.-cosmology.Hubble(1/jnp.exp(t0) - 1, h, omega_b, omega_cdm, omega_rad)/recomb_functions.Gamma_compton(xe0, TCMB_init, YHe))
+        
+        TCMB_init = recomb_inputs.TCMB(t0)  # Initial CMB temperature
+        Tm0 = TCMB_init * (1.-recomb_inputs.H(t0)/recomb_functions.Gamma_compton(xe0, TCMB_init, params['YHe']))
 
         initial_state = jnp.array([xe0, Tm0])
         term = ODETerm(self.xe_tm_derivative)
-        adjoint=ForwardMode()
+        adjoint=self.adjoint()
 
         def temperature_check(t, y, args, **kwargs):
             lna = t
             _, Tm = y
-            z = jnp.exp(-lna) - 1
-            TCMB = cosmology.TCMB(z)
+            TCMB = recomb_inputs.TCMB(lna) 
             TR_MIN = recomb_functions.TR_MIN    # Minimum Tcmb in eV 
-            T_RATIO_MIN = recomb_functions.T_RATIO_MIN   # Minimum Tratio 
+            T_RATIO_MIN = recomb_functions.T_RATIO_MIN  # Minimum Tratio 
             ratio = jnp.minimum(Tm / TCMB, TCMB / Tm)
             return jnp.logical_or(TCMB < TR_MIN, ratio < T_RATIO_MIN) # stop when true
         
         event = Event(temperature_check)
 
+        # Call the solver
         sol = diffeqsolve(
             term, solver, t0=t0, t1=t1, dt0=1e-3, 
             y0=initial_state, 
-            args=(h, omega_b, omega_cdm, Neff, YHe),
+            args=args,
             stepsize_controller=PIDController(rtol, atol),saveat=save_at,
             adjoint=adjoint,
             max_steps=max_steps,
             event = event
         )
-
-        xe_output = sol.ys[:, 0]
-        Tm_output = sol.ys[:, 1]
+        
+        xe_output = sol.ys[:, 0] 
+        Tm_output = sol.ys[:, 1] 
 
         return xe_output, Tm_output, sol.ts
-
 
     def dxe_dlna_twophoton(self, xe, TCMB, Tm, H, nH, Delta):
         """
@@ -595,7 +535,7 @@ class hydrogen_model(eqx.Module):
 
         return (x2s*B2s + x2p*B2p - xe**2*nH*(A2s+A2p)) / H
 
-    def get_current_correction_func(self, TCMB, omega_b, omega_cdm, YHe, Neff):
+    def get_current_correction_func(self, TCMB, args):
         """
         Interpolate correction function for current cosmology.
 
@@ -606,16 +546,9 @@ class hydrogen_model(eqx.Module):
         -----------
         TCMB : float
             CMB temperature (units: eV)
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
 
         Returns:
         --------
@@ -627,17 +560,19 @@ class hydrogen_model(eqx.Module):
         omega_cb_fid = 0.14175
         Neff_fid     = 3.046
 
+        recomb_inputs, params = args
+
 
         # For the user inputed cosmology currently scanned over.
-        omega_H  = omega_b*(1-YHe)
-        omega_cb = omega_b + omega_cdm
+        omega_H  = params['omega_b']*(1-params['YHe'])
+        omega_cb = params['omega_cb']
 
-        Delta        = jnp.interp(TCMB, kB*self.swift[:, 0], self.swift[:, 1])
-        dDelta_domcb = jnp.interp(TCMB, kB*self.swift[:, 0], self.swift[:, 2])
-        dDelta_domH  = jnp.interp(TCMB, kB*self.swift[:, 0], self.swift[:, 3])
-        dDelta_dNeff = jnp.interp(TCMB, kB*self.swift[:, 0], self.swift[:, 4])
+        Delta        = jnp.interp(TCMB, cnst.kB*self.swift[:, 0], self.swift[:, 1])
+        dDelta_domcb = jnp.interp(TCMB, cnst.kB*self.swift[:, 0], self.swift[:, 2])
+        dDelta_domH  = jnp.interp(TCMB, cnst.kB*self.swift[:, 0], self.swift[:, 3])
+        dDelta_dNeff = jnp.interp(TCMB, cnst.kB*self.swift[:, 0], self.swift[:, 4])
         
-        return Delta + (omega_cb-omega_cb_fid)*dDelta_domcb + (omega_H-omega_H_fid)*dDelta_domH + (Neff-Neff_fid)*dDelta_dNeff
+        return Delta + (omega_cb-omega_cb_fid)*dDelta_domcb + (omega_H-omega_H_fid)*dDelta_domH + (params['Neff']-Neff_fid)*dDelta_dNeff
 
     def steady_state_equations(self, xe, H, nH, TCMB, A2s, A2p, B2s, B2p, R2p2s, R2s2p, Delta):
         """
@@ -685,8 +620,8 @@ class hydrogen_model(eqx.Module):
         RLya  = self.Lyn_esc_rate(2, H, nH, x1s)  # Lyman-alpha escape rate.     
         R2s1s = 8.2206     # Two-photon transition rate from 2s to 1s.
         R2p1s = RLya / (1.+Delta) # Two-photon transition rate from 2p to 1s, with HYREC-2 fitting correction function.
-        R1s2s = jnp.exp(-recomb_functions.E21/TCMB)*R2s1s
-        R1s2p = 3.*jnp.exp(-recomb_functions.E21/TCMB)*R2p1s
+        R1s2s = jnp.exp(-cnst.E21/TCMB)*R2s1s
+        R1s2p = 3.*jnp.exp(-cnst.E21/TCMB)*R2p1s
 
         # Upper 2x2 part of T matrix.
         T = T.at[0, 0].set(B2s+R2s2p+R2s1s)
@@ -705,8 +640,8 @@ class hydrogen_model(eqx.Module):
         Computes the Lyman-n escape rate, rate at which photons redshift past the Lyman-n line 
         without being absorbed. We use the convention that n=2 is Ly-alpha, n=3 is Ly-beta...
 
-        Parameters:
-        -----------
+        Parameters
+        ----------
         n : float
             Requested Lyman transition level, should be greater than 2.
         H : float
@@ -716,18 +651,16 @@ class hydrogen_model(eqx.Module):
         x1s : float
             Fraction of 1s bound hydrogen.
 
-        Returns:
-        --------
+        Returns
+        -------
         RLyn : float
             Rate of escape of Lyman-n level.
         """
-        lambda_lya = 2.*jnp.pi*hbar*c / recomb_functions.rydberg * 4./3. # Lyman-alpha Wavelength
+        lambda_lya = 2.*jnp.pi*cnst.hbar*cnst.c / cnst.rydberg * 4./3. # Lyman-alpha Wavelength
         RLya = 8.*jnp.pi*H/3./nH/x1s/lambda_lya**3      # Rate of escape of Lyman-alpha
         RLyn = (4*(n**2-1)/3/n**2)**3 * RLya            # (lambda_lya/lambda_lyn)^3 * RLya
         return RLyn
-    
 
-  
     def TLA_xe_deriv(self, lna, state, args):
         """
         Compute coupled derivatives for ionization fraction and matter temperature
@@ -740,9 +673,8 @@ class hydrogen_model(eqx.Module):
         state : array
             Current state [xe, Tm]
         args : tuple
-            h, omega_b, omega_cdm, Neff, YHe; the Hubble parameter,
-            the baryon denisty Omega_b h^2, the CDM density Omega_cdm h^2, 
-            the effecgive number of neutrinos, and the helium fraction
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
 
         Returns:
         --------
@@ -750,16 +682,14 @@ class hydrogen_model(eqx.Module):
             Time derivatives [dxe/dlna, dTm/dlna] (units: dimensionless, eV)
         """
         xe, Tm  = state
-        h, omega_b, omega_cdm, Neff, YHe = args
+        recomb_inputs, params = args
 
         xHII = xe # since everything else is fully recombined
-        z = jnp.exp(-lna) - 1
-        omega_rad = cosmology.omega_rad0(Neff)
-        nH = cosmology.nH(z, omega_b, YHe)
-        H = cosmology.Hubble(z, h, omega_b, omega_cdm, omega_rad)
-        TCMB = cosmology.TCMB(z) 
+        nH = recomb_inputs.nH(lna)
+        TCMB = recomb_inputs.TCMB(lna)          # eV
+        H = recomb_inputs.H(lna)  
 
-        C = recomb_functions.peebles_C(z, xHII, H, nH)
+        C = recomb_functions.peebles_C(jnp.exp(-lna) - 1.0, xHII, H, nH, args)
         alpha = recomb_functions.alpha_H(Tm)                     
         beta  = recomb_functions.beta_H(Tm)                  
 
@@ -767,11 +697,11 @@ class hydrogen_model(eqx.Module):
         dxe_dt = C * (beta * (1.0 - xe) - alpha * nH * xe**2)
         dxe_dloga = dxe_dt / H
 
-        dTm_dloga = -2.0 * Tm + (recomb_functions.Gamma_compton(xe, TCMB, YHe) / H) * (TCMB - Tm)
+        dTm_dloga = -2.0 * Tm + (recomb_functions.Gamma_compton(xe, TCMB, params['YHe']) / H) * (TCMB - Tm)
 
         return jnp.array([dxe_dloga, dTm_dloga])
     
-    def solve_TLA(self, lna0, xe0, Tm0, h, omega_b, omega_cdm, Neff, YHe, rtol=1e-7, atol=1e-9, solver=Kvaerno3(), max_steps = 4096):
+    def solve_TLA(self, lna0, xe0, Tm0, args, rtol=1e-7, atol=1e-9, solver=Kvaerno3(), max_steps = 4096):
         """
         Solve late-time TLA evolution.
 
@@ -786,16 +716,9 @@ class hydrogen_model(eqx.Module):
             Initial ionization fraction
         Tm0: float
             Starting matter temperature
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         rtol : float, optional
             Relative tolerance (default: 1e-7)
         atol : float, optional
@@ -808,12 +731,11 @@ class hydrogen_model(eqx.Module):
         Returns:
         --------
         tuple
-            (xe_output, Tm_output, lna_output) - ionization fraction, matter temperature, 
+            (xe_output, Tm_output, lna_output) - ionization fraction, matter temperature,
             and log scale factor arrays
         """
         t0 = lna0
         t1 = jnp.inf # lna_axis.max
-
         # need to go at least twice max_steps to make sure we catch t1
         t_arr = jnp.linspace(t0+self.integration_spacing, t0+2*max_steps*self.integration_spacing, 2*max_steps)
 
@@ -822,7 +744,7 @@ class hydrogen_model(eqx.Module):
 
         initial_state = jnp.array([xe0, Tm0])
         term = ODETerm(self.TLA_xe_deriv)
-        adjoint=ForwardMode()
+        adjoint=self.adjoint()
 
         def lna_check(t, y, args, **kwargs):
             return t > self.lna_end # stop when true
@@ -832,7 +754,7 @@ class hydrogen_model(eqx.Module):
         sol = diffeqsolve(
             term, solver, t0=t0, t1=t1, dt0=1e-3, 
             y0=initial_state, 
-            args=(h, omega_b, omega_cdm, Neff, YHe),
+            args=args,
             stepsize_controller=PIDController(rtol, atol),saveat=save_at,
             adjoint=adjoint,
             max_steps=max_steps,

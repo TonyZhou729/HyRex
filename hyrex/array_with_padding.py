@@ -7,19 +7,12 @@ class array_with_padding(eqx.Module):
     """
     Array container with automatic padding management.
 
-    Manages arrays with trailing infinite padding, tracking the last
-    valid element for efficient concatenation operations.
+    Manages arrays with infinite padding, tracking valid data boundaries
+    and providing concatenation operations for sequential data assembly.
 
-    Attributes:
-    -----------
-    arr : array
-        Full array including padding elements
-    padding_size : int
-        Number of infinite padding elements at end
-    lastnum : int
-        Index of last valid (non-infinite) element
-    lastval : float
-        Value of last valid element
+    Methods:
+    --------
+    concat : Concatenate with another array_with_padding instance (units: same as input)
     """
 
     arr : jnp.array
@@ -28,6 +21,17 @@ class array_with_padding(eqx.Module):
     lastval : jnp.float64
 
     def __init__(self,arr):
+        """
+        Initialize array with padding management.
+
+        Automatically detects padding boundaries and computes metadata
+        for efficient array operations.
+
+        Parameters:
+        -----------
+        arr : array
+            Input array with infinite values used as padding
+        """
         self.arr = arr
 
         self.lastnum = jnp.argmax(jnp.isinf(arr)*1)-1
@@ -36,31 +40,36 @@ class array_with_padding(eqx.Module):
 
     def __call__(self):
         """
-        Return the full array including padding.
+        Return the underlying array.
 
         Returns:
         --------
         array
-            Complete array with padding elements
+            The stored array with padding
         """
         return self.arr
 
     def concat(self,other_arr):
         """
-        Concatenate with another padded array.
+        Concatenate with another array_with_padding instance.
 
-        Combines two padded arrays by removing padding from the first array
-        and appending the second array, then recomputing padding length.
+        Combines arrays while properly managing padding boundaries.
+        The current array appears first in the concatenation.
 
         Parameters:
         -----------
         other_arr : array_with_padding
-            Second array to concatenate after this one
+            Another array_with_padding instance to concatenate
 
         Returns:
         --------
         array_with_padding
-            New padded array containing concatenated data
+            New instance containing concatenated arrays with updated padding
+
+        Raises:
+        -------
+        TypeError
+            If other_arr is not an array_with_padding instance
         """
 
         if not isinstance(other_arr, array_with_padding):

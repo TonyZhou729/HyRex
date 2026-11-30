@@ -1,39 +1,104 @@
 import numpy as np
 import jax.numpy as jnp
-from jax import jit, config
+from jax import config
 import equinox as eqx
-from diffrax import Kvaerno3
+from diffrax import Kvaerno3, ForwardMode
+
+from functools import partial
 
 from .hydrogen import hydrogen_model
 from .helium import helium_model
 from .array_with_padding import array_with_padding
+from .interpolators import fast_interp
 config.update("jax_enable_x64", True)
+
+
+class RecombInputs(eqx.Module):
+    """
+    Bundle of pre-recombination background quantities sampled on a 
+    fixed lna grid for computing recombination.
+
+    Attributes
+    ----------
+    lna_grid : jnp.array
+        Uniform log scale-factor sampling axis. (units: dimensionless)
+    TCMB_arr : jnp.array
+        Photon-bath temperature TCMB(lna) (units: eV)
+    nH_arr : jnp.array
+        Hydrogen number density nH(lna) (units: cm^-3)
+    H_arr : jnp.array
+        Hubble parameter H(lna) (units: s^-1)
+
+    Methods
+    -------
+    TCMB : Linear interpolation of CMB temperature over lna (units: eV)
+    nH : Linear interpolation of hydrogen number density over lna (units: cm^-3)
+    H : Linear interpolation of Hubble over lna (units: s^-1)
+    """
+
+    lna_grid : jnp.array
+    TCMB_arr : jnp.array
+    nH_arr   : jnp.array
+    H_arr    : jnp.array
+
+    def TCMB(self, lna):
+        """
+        Linearly interpolate CMB temperature at lna.
+
+        Parameters:
+        -----------
+        lna : float
+            Logarithm of scale factor.
+
+        Returns:
+        --------
+        float
+            CMB temperature TCMB(lna) (units: eV).
+        """
+        return fast_interp(lna, self.lna_grid[0], self.lna_grid[-1], self.TCMB_arr)
+
+    def nH(self, lna):
+        """
+        Linearly interpolate hydrogen number density at lna.
+
+        Parameters:
+        -----------
+        lna : float
+            Logarithm of scale factor.
+
+        Returns:
+        --------
+        float
+            Hydrogen number density nH(lna) (units: cm^-3).
+        """
+        return fast_interp(lna, self.lna_grid[0], self.lna_grid[-1], self.nH_arr)
+
+    def H(self, lna):
+        """
+        Linearly interpolate Hubble parameter at lna.
+
+        Parameters:
+        -----------
+        lna : float
+            Logarithm of scale factor.
+
+        Returns:
+        --------
+        float
+            Hubble parameter H(lna) (units: s^-1).
+        """
+        return fast_interp(lna, self.lna_grid[0], self.lna_grid[-1], self.H_arr)
 
 class recomb_model(eqx.Module):
     """
     Complete recombination model implementation.
 
-    Combines helium and hydrogen recombination calculations with
-    reionization modeling to compute full ionization history.
-
-    Attributes:
-    -----------
-    integration_spacing : float
-        Step size in log scale factor for integration
-    lna_axis_full : array
-        Full log scale factor grid for recombination evolution
-    z1 : float
-        Final redshift for evolution
-    twog_redshift : float
-        Redshift at which two-photon processes become negligible
-    He4equil_redshift : float
-        Redshift threshold for HeII+III equilibrium phase
-    idx_4He_equil : array
-        Indices for HeII+III equilibrium phase on full grid
+    Combines helium and hydrogen recombination calculations 
+    to compute full ionization history.
 
     Methods:
     --------
-    get_history : Compute complete recombination and reionization history (units: dimensionless)
+    get_history : Compute complete recombination history (units: dimensionless)
     """
 
     integration_spacing : jnp.float64
@@ -45,12 +110,14 @@ class recomb_model(eqx.Module):
     He4equil_redshift : jnp.float64
     idx_4He_equil : jnp.array
 
-    def __init__(self,integration_spacing = 5.0e-4, z0=8000., z1=0.):
+    adjoint : "diffrax.adjoint" = eqx.field(static=True)
+
+    def __init__(self, integration_spacing = 5.0e-4, z0=8000., z1=0., adjoint = ForwardMode):
         """
         Initialize complete recombination model.
 
-        Sets up time grids and parameters for helium recombination,
-        hydrogen recombination, and reionization phases.
+        Sets up time grids and parameters for helium recombination
+        and hydrogen recombination phases.
 
         Parameters:
         -----------
@@ -60,8 +127,12 @@ class recomb_model(eqx.Module):
             Initial redshift (default: 8000.)
         z1 : float, optional
             Final redshift (default: 0.)
+        adjoint : diffrax.adjoint
+            Adjoint mode for diffrax solves (static field).  Defaults
+            to ForwardMode.
         """
         self.integration_spacing = integration_spacing
+        self.adjoint = adjoint
         self.z1 = z1
 
         # Define time axes
@@ -72,33 +143,15 @@ class recomb_model(eqx.Module):
 
         self.idx_4He_equil = jnp.where(self.lna_axis_full <= -jnp.log(self.He4equil_redshift))[0]
 
-    @jit
-    def __call__(self, h, omega_b, omega_cdm, Neff, YHe, z_reion = 11, Delta_z_reion = 0.5, z_reion_He = 3.5, Delta_z_reion_He = 0.5, exp_reion = 1.5, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def __call__(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
         """
-        Compute complete recombination and reionization history.
+        Compute complete recombination history.
 
         Parameters:
         -----------
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
-        z_reion : float, optional
-            Reionization redshift (default: 11)
-        Delta_z_reion : float, optional
-            Reionization transition width (default: 0.5)
-        z_reion_He : float, optional
-            Reionization redshift of singly-ionized helium (default: 3.5)
-        Delta_z_reion_He : float, optional
-            Reionization transition width for singly-ionized helium (default: 0.5)
-        exp_reion : float, optional
-            Power of 1+z appearing in tanh argument during reionization (default: 3/2)
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         rtol : float, optional
             Relative tolerance for ODE solver (default: 1e-6)
         atol : float, optional
@@ -111,38 +164,23 @@ class recomb_model(eqx.Module):
         Returns:
         --------
         tuple
-            (xe_full_reion, lna_full, Tm, lna_Tm) - complete ionization history
-            with reionization, log scale factor, matter temperature, and temperature grid
+            (xe_full_reion, lna_full, Tm, lna_Tm) - complete ionization history,
+            log scale factor, matter temperature, and temperature grid
         """
-        return self.get_history(h, omega_b, omega_cdm, Neff, YHe, z_reion, Delta_z_reion, z_reion_He, Delta_z_reion_He, exp_reion, rtol, atol, solver, max_steps)
-    
-    # do not jit, use call instead
-    def get_history(self, h, omega_b, omega_cdm, Neff, YHe, z_reion = 11, Delta_z_reion = 0.5, z_reion_He = 3.5, Delta_z_reion_He = 0.5, exp_reion=1.5, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+        return self.get_history(args, rtol, atol, solver, max_steps)
+
+    def get_history(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
         """
-        Compute complete recombination and reionization history.
+        Compute complete recombination history.
+
+        Combines helium recombination and hydrogen recombination to
+        produce ionization fraction evolution (excluding reionization).
 
         Parameters:
         -----------
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
-        z_reion : float, optional
-            Reionization redshift of hydorgen and neutral helium (default: 11)
-        Delta_z_reion : float, optional
-            Reionization transition width for hydorgen and neutral helium (default: 0.5)
-        z_reion_He : float, optional
-            Reionization redshift of singly-ionized helium (default: 3.5)
-        Delta_z_reion_He : float, optional
-            Reionization transition width for singly-ionized helium (default: 0.5)
-        exp_reion : float, optional
-            Power of 1+z appearing in tanh argument during reionization (default: 3/2)
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         rtol : float, optional
             Relative tolerance for ODE solver (default: 1e-6)
         atol : float, optional
@@ -155,36 +193,15 @@ class recomb_model(eqx.Module):
         Returns:
         --------
         tuple
-            (xe_full_reion, lna_full, Tm, lna_Tm) - complete ionization history
-            with reionization, log scale factor, matter temperature, and temperature grid
+            (xe_full_reion, lna_full, Tm, lna_Tm) containing complete ionization
+            fraction evolution, log scale factor grid, matter temperature, and
+            temperature grid
         """
+
+        recomb_inputs, params = args
         lna_axis_4Heequil  = self.lna_axis_full[self.idx_4He_equil]
 
-        xe_4He, lna_4He = helium_model(lna_axis_4Heequil)(h, omega_b, omega_cdm, Neff, YHe,)
-        xe_full, lna_full, Tm, lna_Tm = hydrogen_model(xe_4He,lna_4He,-jnp.log(1+self.z1),lna_4He.lastval,self.twog_redshift)(h, omega_b, omega_cdm, Neff, YHe)
+        xe_4He, lna_4He = helium_model(lna_axis_4Heequil, adjoint=self.adjoint)(args)
+        xe_full, lna_full, Tm, lna_Tm = hydrogen_model(xe_4He,lna_4He,-jnp.log(1+self.z1),lna_4He.lastval,self.twog_redshift, adjoint=self.adjoint)(args)
 
-        ### Hydrogen Reionization ###
-        # We patch a simple tanh solution to the tail of the electron fraction result.
-        fHe = YHe / 4 / (1-YHe)
-        z = 1/jnp.exp(lna_full.arr) - 1
-        y = (1+z)**(exp_reion)
-
-        y_reion = (1+z_reion)**(exp_reion)
-        Delta_y_reion = exp_reion * (1+z_reion)**(exp_reion-1) * Delta_z_reion
-        tanh_arg = (y_reion - y) / Delta_y_reion
-
-        xe_reion_correction = (1+fHe)/2 * (1 + jnp.tanh(tanh_arg))
-        
-        ### Helium Reionization ###
-        # The above accounts for hydrogen and the first ionization level of helium.
-        # Let's also account for the second ionization of helium:
-        tanh_arg_He = (z_reion_He - z)/Delta_z_reion_He
-        xe_HeII_reion_correction = fHe/2 * (1 + jnp.tanh(tanh_arg_He))
-        xe_full_arr = xe_reion_correction + xe_HeII_reion_correction + xe_full.arr 
-
-        xe_full_reion = array_with_padding(xe_full_arr)
-        ### End of Reionization ###
-
-        # best return the whole array-with-padding object 
-        # so we can interpolate over the padding
-        return (xe_full_reion, lna_full, Tm, lna_Tm)  
+        return (xe_full, lna_full, Tm, lna_Tm)

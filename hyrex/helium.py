@@ -4,11 +4,11 @@ import equinox as eqx
 
 from diffrax import diffeqsolve, SaveAt, ODETerm, Kvaerno3, PIDController, ForwardMode, Event
 
-from . import cosmology
-from .cosmology import kB, not4
+from . import constants as cnst
 from . import recomb_functions
 from .array_with_padding import array_with_padding
 config.update("jax_enable_x64", True)
+
 
 class helium_model(eqx.Module):
     """
@@ -16,17 +16,6 @@ class helium_model(eqx.Module):
 
     Computes helium ionization fraction evolution through multiple phases:
     HeII+III equilibrium, post-Saha HeII expansion, and full HeII recombination.
-
-    Attributes:
-    -----------
-    integration_spacing : float
-        Step size in log scale factor for integration
-    lna_axis_4Heequil : array
-        Log scale factor grid for HeII+III equilibrium phase
-    concrete_axis_size : array
-        Pre-allocated array for HeII full recombination phase
-    concrete_axis_size_postSahaHe : array
-        Pre-allocated array for post-Saha HeII expansion phase
 
     Methods:
     --------
@@ -46,7 +35,9 @@ class helium_model(eqx.Module):
     concrete_axis_size : jnp.array
     concrete_axis_size_postSahaHe : jnp.array
 
-    def __init__(self,lna_axis_4Heequil,integration_spacing = 5.0e-4, Nsteps=800, Nsteps_postSahaHe=4000,z0=8000., z1=20.):
+    adjoint : "diffrax.adjoint" = eqx.field(static=True)
+
+    def __init__(self, lna_axis_4Heequil, integration_spacing = 5.0e-4, Nsteps=800, Nsteps_postSahaHe=4000, z0=8000., z1=20., adjoint = ForwardMode):
         """
         Initialize helium recombination model.
 
@@ -64,33 +55,27 @@ class helium_model(eqx.Module):
             Initial redshift (default: 8000.)
         z1 : float, optional
             Final redshift (default: 20.)
+        adjoint : diffrax.adjoint
+            Adjoint mode for diffrax solves (static field).  Defaults
+            to ForwardMode.
         """
-
         self.integration_spacing = integration_spacing
         self.concrete_axis_size_postSahaHe = jnp.zeros(Nsteps_postSahaHe)
 
         # Define time axes
         self.lna_axis_4Heequil = lna_axis_4Heequil
         self.concrete_axis_size = jnp.zeros(Nsteps)
+        self.adjoint = adjoint
 
-
-    @jit
-    def __call__(self, h, omega_b, omega_cdm, Neff, YHe, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def __call__(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
         """
         Compute helium recombination history.
 
         Parameters:
         -----------
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         rtol : float, optional
             Relative tolerance for ODE solver (default: 1e-6)
         atol : float, optional
@@ -105,9 +90,9 @@ class helium_model(eqx.Module):
         tuple
             (xe_4He, lna_4He) - helium ionization fraction and log scale factor
         """
-        return self.get_helium_history(h, omega_b, omega_cdm, Neff, YHe, rtol, atol, solver, max_steps)
+        return self.get_helium_history(args, rtol, atol, solver, max_steps)
     
-    def get_helium_history(self, h, omega_b, omega_cdm, Neff, YHe, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def get_helium_history(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
         """
         Compute complete helium recombination history through all phases.
 
@@ -116,16 +101,9 @@ class helium_model(eqx.Module):
 
         Parameters:
         -----------
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         rtol : float, optional
             Relative tolerance for ODE solver (default: 1e-6)
         atol : float, optional
@@ -141,23 +119,25 @@ class helium_model(eqx.Module):
             (xe_4He, lna_4He) containing helium ionization fraction evolution
             and log scale factor grid
         """
+        # Calculate omega_rad today using input Neff.
+        # omega_rad = cosmology.omega_rad0(Neff)
 
         # Compute xe at different phases
 
         # Give it a large enough array of lna to work with
-        xe_output_4He_equil, lna_output_4He_equil = self.xesaha_HeII_III(self.lna_axis_4Heequil,omega_b, YHe)
+        xe_output_4He_equil, lna_output_4He_equil = self.xesaha_HeII_III(self.lna_axis_4Heequil, args)
         
         xe_output_4He_equil_obj = array_with_padding(xe_output_4He_equil)
         lna_output_4He_equil_obj = array_with_padding(lna_output_4He_equil)
 
         # this one MUST start shifted by one redshift bin to avoid overlapping redshifts
-        xe_output_4He_postSaha, lna_output_4He_postSaha = self.post_saha_xHeII(lna_output_4He_equil_obj.lastval + self.integration_spacing, h, omega_b, omega_cdm, Neff, YHe)
+        xe_output_4He_postSaha, lna_output_4He_postSaha = self.post_saha_xHeII(lna_output_4He_equil_obj.lastval + self.integration_spacing, args)
 
         xe_4He_equil_post = xe_output_4He_equil_obj.concat(array_with_padding(xe_output_4He_postSaha))
         lna_4He_equil_post = lna_output_4He_equil_obj.concat(array_with_padding(lna_output_4He_postSaha))
 
         xe_output_4He_full, lna_output_4He_full = self.solve_HeII_full(
-            lna_4He_equil_post.lastval, xe_4He_equil_post.lastval, h, omega_b, omega_cdm, Neff, YHe, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=4096)
+            lna_4He_equil_post.lastval, xe_4He_equil_post.lastval, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=4096)
 
         xe_4He = xe_4He_equil_post.concat(array_with_padding(xe_output_4He_full))
         lna_4He = lna_4He_equil_post.concat(array_with_padding(lna_output_4He_full))
@@ -173,7 +153,7 @@ class helium_model(eqx.Module):
 
     # High tempateratures (z >~ 4000).  Function to calculate xe in He II + III equilibrium
     # We use this form until xHeIII is 1e-9
-    def xesaha_HeII_III(self, lna_axis, omega_b, YHe, threshold=1e-9):
+    def xesaha_HeII_III(self, lna_axis, args, threshold=1e-9):
         """
         Compute xe in HeII+III equilibrium phase.
 
@@ -184,10 +164,9 @@ class helium_model(eqx.Module):
         -----------
         lna_axis : array
             Log scale factor grid
-        omega_b : float
-            The baryon density Omega_b h^2
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         threshold : float, optional
             Threshold for HeIII fraction to stop calculation (default: 1e-9)
 
@@ -196,6 +175,7 @@ class helium_model(eqx.Module):
         tuple
             (xe_output, lna_output) - ionization fraction and log scale factor arrays
         """
+        recomb_inputs, params = args
         # Pre-allocate xe_output
         xe_output = jnp.ones_like(lna_axis)*jnp.inf
         lna_output = jnp.ones_like(lna_axis)*jnp.inf
@@ -209,14 +189,13 @@ class helium_model(eqx.Module):
             lna = lna_axis[iz]
 
             # Cosmological parameters
-            z = jnp.exp(-lna) - 1.
-            TCMB = cosmology.TCMB(z)
-            nH = cosmology.nH(z, omega_b, YHe)
+            TCMB = recomb_inputs.TCMB(lna)
+            nH = recomb_inputs.nH(lna)
  
             # compute xHeIII
-            fHe = YHe/(1.-YHe)/not4 # abundance of helium by number
+            fHe = params['YHe']/(1.-params['YHe'])/3.97153 # abundance of helium by number
             # Saha ratio xe * xHeIII / xHeII
-            s = 2.414194e15 * TCMB/kB * jnp.sqrt(TCMB/kB) * jnp.exp(-631462.7 / (TCMB/kB)) / nH
+            s = 2.414194e15 * TCMB/cnst.kB * jnp.sqrt(TCMB/cnst.kB) * jnp.exp(-631462.7 / (TCMB/cnst.kB)) / nH
             xHeIII = 2 * s * fHe / (1 + s + fHe) / (1 + jnp.sqrt(1 + 4 * s * fHe / (1 + s + fHe)**2))
             xe = 1 + fHe + xHeIII
 
@@ -239,8 +218,12 @@ class helium_model(eqx.Module):
         # Initial state: (xe_output, xe, iz, stop flag)
         initial_state = (xe_output, lna_output, xe, iz, stop)
 
-        # Run the while loop until the stop condition is met
-        final_state = lax.while_loop(stop_condition, compute_xe, initial_state)
+        # kind argument is selected based on adjoint to enable the corresponding autodifferentiation. 
+        final_state = eqx.internal.while_loop(
+            stop_condition, compute_xe, initial_state,
+            max_steps=lna_axis.size,
+            kind='lax' if self.adjoint is ForwardMode else 'checkpointed',
+        )
 
         # Unpack the final state
         xe_output_final, lna_output_final, _, _, _ = final_state
@@ -249,7 +232,7 @@ class helium_model(eqx.Module):
         return xe_output_final, lna_output_final
 
 
-    def xHeII_post_Saha(self, lna, omega_b, YHe):
+    def xHeII_post_Saha(self, lna, args):
         """
         Compute HeII fraction in post-Saha regime.
 
@@ -259,35 +242,28 @@ class helium_model(eqx.Module):
         -----------
         lna : float
             Log scale factor
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
 
         Returns:
         --------
         float
             HeII fraction (units: dimensionless)
         """
-        fHe = YHe/(1.-YHe)/not4
+        recomb_inputs, params = args
+        fHe = params['YHe']/(1.-params['YHe'])/3.97153
 
-        z = jnp.exp(-lna) - 1.
-        TCMB = cosmology.TCMB(z)
-        nH = cosmology.nH(z, omega_b, YHe)
+        TCMB = recomb_inputs.TCMB(lna)
+        nH = recomb_inputs.nH(lna)
 
         # Saha ratio xe * xHeII / xHeI
-        s = 4 * 2.414194e15 * TCMB/kB * jnp.sqrt(TCMB/kB) * jnp.exp(-285325. / (TCMB/kB)) / nH
+        s = 4 * 2.414194e15 * TCMB/cnst.kB * jnp.sqrt(TCMB/cnst.kB) * jnp.exp(-285325. / (TCMB/cnst.kB)) / nH
         xHeII = 2 * s * fHe / (1 + s) / (1 + jnp.sqrt(1 + 4 * s * fHe / (1 + s)**2))
 
         return xHeII
 
-    def xH1_Saha(self, lna, omega_b, YHe):
+    def xH1_Saha(self, lna, args):
         """
         Compute neutral hydrogen fraction in Saha equilibrium.
 
@@ -298,28 +274,27 @@ class helium_model(eqx.Module):
         -----------
         lna : float
             Log scale factor
-        omega_b : float
-            The baryon density Omega_b h^2
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
 
         Returns:
         --------
         float
             Neutral hydrogen fraction (units: dimensionless)
         """
-        z = jnp.exp(-lna) - 1.
-        TCMB = cosmology.TCMB(z)
-        nH = cosmology.nH(z, omega_b, YHe)
-        xHeII = self.xHeII_post_Saha(lna, omega_b, YHe)
-        s = 2.4127161187130e15* TCMB/kB * jnp.sqrt(TCMB/kB)*jnp.exp(-157801.37882/(TCMB/kB))/nH
+        recomb_inputs, params = args
+        TCMB = recomb_inputs.TCMB(lna)
+        nH = recomb_inputs.nH(lna)    
+        xHeII = self.xHeII_post_Saha(lna, args)
+        s = 2.4127161187130e15* TCMB/cnst.kB * jnp.sqrt(TCMB/cnst.kB)*jnp.exp(-157801.37882/(TCMB/cnst.kB))/nH
         xH1 = jnp.where(s>1e5,(1.+xHeII)/s - (xHeII**2 + 3.*xHeII + 2.)/s**2,\
             jnp.where(s==0,1,1.-2./(1.+ xHeII/s + jnp.sqrt((1.+ xHeII/s)*(1.+ xHeII/s) +4./s))))
         return xH1
 
     # xHeII near equilibrium
     # Returns xHeII-->xe (98 of 1011.3758).  Integrate until delta x_e ~ 1e-5
-    def post_saha_xHeII(self, starting_lna, h, omega_b, omega_cdm, Neff, YHe, threshold=1e-5):
+    def post_saha_xHeII(self, starting_lna, args, threshold=1e-5):
         """
         Compute post-Saha HeII expansion phase.
 
@@ -330,16 +305,9 @@ class helium_model(eqx.Module):
         -----------
         starting_lna : float
             Initial log scale factor
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         threshold : float, optional
             Threshold for deviation from Saha (default: 1e-5)
 
@@ -348,6 +316,7 @@ class helium_model(eqx.Module):
         tuple
             (xe_output, lna_output) - ionization fraction and log scale factor arrays
         """
+        recomb_inputs, params = args
         # Pre-allocate xe_output
         xe_output = jnp.ones_like(self.concrete_axis_size_postSahaHe)*jnp.inf
         lna_output = jnp.ones_like(self.concrete_axis_size_postSahaHe)*jnp.inf
@@ -360,14 +329,14 @@ class helium_model(eqx.Module):
 
             lna = starting_lna + iz*self.integration_spacing
             
-            xHeII = self.xHeII_post_Saha(lna, omega_b, YHe)
-            xH1 = self.xH1_Saha(lna, omega_b, YHe)
+            xHeII = self.xHeII_post_Saha(lna, args)
+            xH1 = self.xH1_Saha(lna, args)
             xe_saha = 1 - xH1 + xHeII
             
             # Do post saha expansion.  Assume all hydrogen is ionized.
             grad_dxedlna_func = grad(self.helium_dxHeIIdlna, argnums=0) 
-            grad_dxedlna = grad_dxedlna_func(xe_saha, lna, h, omega_b, omega_cdm, Neff, YHe)
-            dxe_Saha_dlna = grad(self.xHeII_post_Saha,argnums=0)(lna, omega_b, YHe)
+            grad_dxedlna = grad_dxedlna_func(xe_saha, lna, args)
+            dxe_Saha_dlna = grad(self.xHeII_post_Saha,argnums=0)(lna, args)
             xe = xe_saha + dxe_Saha_dlna / grad_dxedlna
 
             # Store current xe value in the output array
@@ -390,8 +359,12 @@ class helium_model(eqx.Module):
         # Initial state: (xe_output, xe, iz, stop flag)
         initial_state = (xe_output, lna_output, xe, iz, stop)
 
-        # Run the while loop until the stop condition is met
-        final_state = lax.while_loop(stop_condition, compute_xe, initial_state)
+        # kind argument is selected based on adjoint to enable the corresponding autodifferentiation. 
+        final_state = eqx.internal.while_loop(
+            stop_condition, compute_xe, initial_state,
+            max_steps=self.concrete_axis_size_postSahaHe.size,
+            kind='lax' if self.adjoint is ForwardMode else 'checkpointed',
+        )
 
         # Unpack the final state
         xe_output_final, lna_output_final, _, _, _ = final_state
@@ -399,7 +372,7 @@ class helium_model(eqx.Module):
         # Return the electron fraction array and the stopping `lna` value
         return xe_output_final, lna_output_final
 
-    def helium_dxHeIIdlna(self, xe, lna, h, omega_b, omega_cdm, Neff, YHe):
+    def helium_dxHeIIdlna(self, xe, lna, args):
         """
         Compute HeII recombination rate.
 
@@ -412,54 +385,47 @@ class helium_model(eqx.Module):
             Current total ionization fraction
         lna : float
             Log scale factor
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
 
         Returns:
         --------
         float
             HeII recombination rate dxHeII/dlna (units: dimensionless)
         """
+        recomb_inputs, params = args
 
-        fHe = YHe/(1.-YHe)/not4 # abundance of helium by number
+        fHe = params['YHe']/(1.-params['YHe'])/3.97153 # abundance of helium by number
 
         # cosmology
         #lna = -jnp.log(1+z)
-        z = jnp.exp(-lna) - 1.
-        TCMB = cosmology.TCMB(z)
-        nH = cosmology.nH(z, omega_b, YHe)# hydrogen number density, 1/cm^3
-        H = cosmology.Hubble(z, h, omega_b, omega_cdm, cosmology.omega_rad0(Neff))  # Hubble parameter, 1/s
-        GammaC = recomb_functions.Gamma_compton(xe, TCMB, YHe)  # Compton scattering rate, 1/s
+        TCMB = recomb_inputs.TCMB(lna)      # eV
+        nH = recomb_inputs.nH(lna)  # hydrogen number density, 1/cm^3
+        H = recomb_inputs.H(lna)  # Hubble parameter, 1/s
+        GammaC = recomb_functions.Gamma_compton(xe, TCMB, params['YHe'])  # Compton scattering rate, 1/s
 
         # compute xH1 in Saha equilibrium, xHeII in post-saha
-        xH1 = self.xH1_Saha(lna, omega_b, YHe)
+        xH1 = self.xH1_Saha(lna, args)
         # use xe  = xHeII + (1.-xH1)
         xHeII = xe - (1.-xH1)
 
         # Saha ratio and abundances
-        s0 = 2.414194e15 * TCMB/kB * jnp.sqrt(TCMB/kB) / nH * 4
-        s = s0 * jnp.exp(-285325. / (TCMB/kB))
-        y2s = jnp.exp(46090. / (TCMB/kB)) / s0
-        y2p = jnp.exp(39101. / (TCMB/kB)) / s0 * 3
+        s0 = 2.414194e15 * TCMB/cnst.kB * jnp.sqrt(TCMB/cnst.kB) / nH * 4
+        s = s0 * jnp.exp(-285325. / (TCMB/cnst.kB))
+        y2s = jnp.exp(46090. / (TCMB/cnst.kB)) / s0
+        y2p = jnp.exp(39101. / (TCMB/cnst.kB)) / s0 * 3
         
         # Continuum opacity and optical depth
         etacinv =  9.15776e22 * H / (nH* xH1)
         g2pinc = (
-            1.976e6 / (1 - jnp.exp(-6989. / (TCMB/kB))) +
-            6.03e6 / (jnp.exp(19754. / (TCMB/kB)) - 1) +
-            1.06e8 / (jnp.exp(21539. / (TCMB/kB)) - 1) +
-            2.18e6 / (jnp.exp(28496. / (TCMB/kB)) - 1) +
-            3.37e7 / (jnp.exp(29224. / (TCMB/kB)) - 1) +
-            1.04e6 / (jnp.exp(32414. / (TCMB/kB)) - 1) +
-            1.51e7 / (jnp.exp(32781. / (TCMB/kB)) - 1)
+            1.976e6 / (1 - jnp.exp(-6989. / (TCMB/cnst.kB))) +
+            6.03e6 / (jnp.exp(19754. / (TCMB/cnst.kB)) - 1) +
+            1.06e8 / (jnp.exp(21539. / (TCMB/cnst.kB)) - 1) +
+            2.18e6 / (jnp.exp(28496. / (TCMB/cnst.kB)) - 1) +
+            3.37e7 / (jnp.exp(29224. / (TCMB/cnst.kB)) - 1) +
+            1.04e6 / (jnp.exp(32414. / (TCMB/cnst.kB)) - 1) +
+            1.51e7 / (jnp.exp(32781. / (TCMB/cnst.kB)) - 1)
         )
         
         # Optical depth and escape probability
@@ -477,8 +443,8 @@ class helium_model(eqx.Module):
         #   relative to N_line in 21P
         # divide by tau2p to get effective increase in escape prob.
         # factor of 0.964525 is phase space factor for intercom vs allowed line -- (584/591)^3
-        pesc = pesc + (1.-jnp.exp(-1.023e-7*tau2p))*(0.964525*jnp.exp(2947./(TCMB/kB))-enh*jnp.exp(-6.14e13/etacinv))/tau2p
-
+        pesc = pesc + (1.-jnp.exp(-1.023e-7*tau2p))*(0.964525*jnp.exp(2947./(TCMB/cnst.kB))-enh*jnp.exp(-6.14e13/etacinv))/tau2p
+        
         # Total decay rate
         ydown = (50.94 * y2s) + (1.7989e9 * y2p * pesc)
         
@@ -500,11 +466,8 @@ class helium_model(eqx.Module):
         state : float
             Current HeII ionization state
         args : tuple
-            h, omega_b, omega_cdm, Neff, YHe, omega_rad; the Hubble parameter,
-            the baryon denisty Omega_b h^2, the CDM density Omega_cdm h^2, 
-            the effecgive number of neutrinos, the helium fraction, and 
-            the radiation energy density (determined by Neff and can be 
-            computed by cosmology.omega_rad0(Neff))
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
 
         Returns:
         --------
@@ -512,14 +475,14 @@ class helium_model(eqx.Module):
             Time derivative of HeII fraction (units: dimensionless)
         """
         
-        h, omega_b, omega_cdm, Neff, YHe = args
+        recomb_inputs, params = args
         #z = 1. / jnp.exp(lna) - 1.
         # use xe  = xHeII + (1.-xH1)
-        xe = state + self.xH1_Saha(lna, omega_b, YHe)
+        xe = state + self.xH1_Saha(lna, args)
 
-        return self.helium_dxHeIIdlna(xe, lna, h, omega_b, omega_cdm, Neff, YHe)
+        return self.helium_dxHeIIdlna(xe, lna, args)
 
-    def solve_HeII_full(self, starting_lna, xe0, h, omega_b, omega_cdm, Neff, YHe, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def solve_HeII_full(self, starting_lna, xe0, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
         """
         Solve full HeII recombination evolution.
 
@@ -532,16 +495,9 @@ class helium_model(eqx.Module):
             Initial log scale factor
         xe0 : float
             Initial ionization fraction
-        h : float
-            Hubble parameter
-        omega_b : float
-            The baryon density Omega_b h^2
-        omega_cdm : float
-            The density of Cold Dark Matter Omega_cdm h^2
-        Neff : float
-            Effective number of neutrinos
-        YHe : float
-            Helium fraction
+        args : tuple
+            Recombination input arrays and cosmological parameters
+            (recomb_inputs, params).
         rtol : float, optional
             Relative tolerance (default: 1e-6)
         atol : float, optional
@@ -556,9 +512,10 @@ class helium_model(eqx.Module):
         tuple
             (xe_output, lna_output) - ionization fraction and log scale factor arrays
         """
+        recomb_inputs, params = args
 
         # Initial conditions
-        TCMB_init = cosmology.TCMB(jnp.exp(-starting_lna) - 1.)
+        TCMB_init = recomb_inputs.TCMB(starting_lna)  # Initial matter temperature
         initial_state = jnp.array([xe0])
         term = ODETerm(self.xe_derivative_HeII)
 
@@ -569,30 +526,31 @@ class helium_model(eqx.Module):
         t_arr = jnp.linspace(t0+self.integration_spacing, t0+max_steps*self.integration_spacing, max_steps)
 
         save_at = SaveAt(ts=t_arr)
-        adjoint=ForwardMode()
+        adjoint=self.adjoint()
 
         def He_check(t, y, args, **kwargs):
             lna = t
-            xH1 = self.xH1_Saha(lna, omega_b, YHe)
-            
+            xH1 = self.xH1_Saha(lna, args)
+
             # use xe  = xHeII + (1.-xH1)
             # y is current state, [0] flattens jnp.array
             xHeII = y[0] - (1.-xH1)
             return xHeII < 1e-4
+        
+        event = Event(He_check)
 
         sol = diffeqsolve(
             term, solver, t0=t0, t1=t1, dt0=1e-3, 
             y0=initial_state, 
-            args=(h, omega_b, omega_cdm, Neff, YHe),
+            args=args,
             stepsize_controller=PIDController(rtol, atol),saveat=save_at,
-            event=Event(He_check),
-            adjoint=adjoint
+            event = event,
+            adjoint=adjoint,
+            max_steps = 4096,
         )
-
+        
         xe_output = sol.ys[:, 0]  
         lna_output = sol.ts
 
-
         return xe_output, lna_output
-
 
