@@ -1,0 +1,96 @@
+name: Publish to TestPyPI
+
+# Dry run of a release, started by hand from the Actions tab.  Uploads hyrexy X.Y.Z.devN
+# to TestPyPI, where X.Y.Z is __version__ in hyrex/version.py and N is the run number,
+# so every run gets a fresh version.  Then installs that version back from TestPyPI and
+# smoke-tests it.  To install it yourself:
+#   pip install hyrexy==X.Y.Z.devN --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/
+# Pin the exact version: pip skips dev releases otherwise and takes hyrexy 0.1.0 from PyPI.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Stamp a dev version
+        id: version
+        run: |
+          sed -i -E "s/^__version__ = \"(.*)\"$/__version__ = \"\1.dev${GITHUB_RUN_NUMBER}\"/" hyrex/version.py
+          version=$(python -c "exec(open('hyrex/version.py').read()); print(__version__)")
+          echo "Building hyrexy $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check --strict dist/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-testpypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write  # trusted publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  install-from-testpypi:
+    needs: [build, publish-testpypi]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install from TestPyPI
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          # Only hyrexy itself comes from TestPyPI; its dependencies come from PyPI, since
+          # TestPyPI also hosts unrelated uploads under real package names.
+          for attempt in 1 2 3 4 5 6; do
+            pip install --no-deps --index-url https://test.pypi.org/simple/ "hyrexy==$VERSION" && break
+            echo "hyrexy $VERSION not on the TestPyPI index yet; retrying in 30 s"
+            sleep 30
+          done
+          python -c "import importlib.metadata as m; print('\n'.join(m.requires('hyrexy')))" > requirements.txt
+          pip install -r requirements.txt
+
+      - name: Smoke-test
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python -c "
+          import equinox as eqx, jax.numpy as jnp
+          import hyrex, hyrex.version
+          from hyrex.hyrex import recomb_model
+          from hyrex.cosmology import recomb_args
+          assert hyrex.version.__version__ == '$VERSION', hyrex.version.__version__
+          rmodel = recomb_model()
+          xe, lna, Tm, lna_Tm = eqx.filter_jit(rmodel)(recomb_args(rmodel, 0.7, 0.0224, 0.12, 3.044, 0.245))
+          assert jnp.isfinite(xe.lastval) and 0. < xe.lastval < 1e-3, xe.lastval
+          print('hyrexy', hyrex.version.__version__, 'from', hyrex.__file__, '; xe(z=0) =', xe.lastval)
+          "

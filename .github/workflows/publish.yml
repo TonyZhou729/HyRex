@@ -2,11 +2,10 @@ name: Publish to PyPI
 
 # Publishing a GitHub release (tag vX.Y.Z) uploads hyrexy X.Y.Z to PyPI;
 # X.Y.Z must match __version__ in hyrex/version.py.
-# Running this workflow by hand uploads the current version to TestPyPI instead.
+# For a dry run on TestPyPI, use testpypi.yml.
 on:
   release:
     types: [published]
-  workflow_dispatch:
 
 jobs:
   build:
@@ -20,7 +19,6 @@ jobs:
           python-version: '3.12'
 
       - name: Check the release tag matches hyrex/version.py
-        if: github.event_name == 'release'
         run: |
           version=$(python -c "exec(open('hyrex/version.py').read()); print(__version__)")
           if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
@@ -55,25 +53,7 @@ jobs:
           name: dist
           path: dist/
 
-  publish-testpypi:
-    if: github.event_name == 'workflow_dispatch'
-    needs: build
-    runs-on: ubuntu-latest
-    environment: testpypi
-    permissions:
-      id-token: write  # trusted publishing
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-
   publish-pypi:
-    if: github.event_name == 'release'
     needs: build
     runs-on: ubuntu-latest
     environment: pypi
