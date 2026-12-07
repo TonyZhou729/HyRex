@@ -210,26 +210,23 @@ def effective_coefficients(TCMB, Tm, H, nH, x1s):
     """
     """ Step 0: Set up interpolation environment. """
 
-    # Determine which columns of alpha_tab to use based on TCMB, Tm
-    # Always take the smaller of the two in numerator, such that ratio is < 1.
-    
-    # The if statements are only necessary if Tm > TCMB ever, but that seems not realistic?
-    #T_RATIO_now = jnp.where(Tm < TCMB, Tm/TCMB, TCMB/Tm) # The input point to interpolate at.
-    #A2s_column = jnp.where(Tm < TCMB, 0, 2)
-    #A2p_column = A2s_column + 1
-    T_RATIO_now = Tm/TCMB
-    A2s_column = 0
-    A2p_column = 1
+    # The table is tabulated in T_RATIO = min(Tm/TCMB, TCMB/Tm).
+    # Tm can be greater than TCMB at late time due to exotic heating.
+    Tm_below_TCMB = Tm < TCMB
+    T_RATIO_now = jnp.where(Tm_below_TCMB, Tm/TCMB, TCMB/Tm)
 
     # Determine the array position of the requested temperatures relative to the tabulated axis.
     # For instance, if axis is [0, 2, 4, 6, 8], requesting 3 should be position 1.5
     # This is needed to use ndimage.map_coordinates
     TCMB_index = jnp.interp(jnp.log(TCMB), TR_axis, jnp.arange(TR_axis.size))
     T_RATIO_index = jnp.interp(T_RATIO_now, T_RATIO_axis, jnp.arange(T_RATIO_axis.size))
-    
-    """ Step 1: Obtain recombination coefficients A2s, A2p by interpolating tabulated alpha. """    
-    A2s = jnp.exp(map_coordinates(jnp.log(A2s_table[:, :, A2s_column]), [TCMB_index, T_RATIO_index], order=1))
-    A2p = jnp.exp(map_coordinates(jnp.log(A2p_table[:, :, A2p_column]), [TCMB_index, T_RATIO_index], order=1))
+
+    """ Step 1: Obtain recombination coefficients A2s, A2p by interpolating tabulated alpha. """
+    def interp_column(table, column):
+        return jnp.exp(map_coordinates(jnp.log(table[:, :, column]), [TCMB_index, T_RATIO_index], order=1))
+
+    A2s = jnp.where(Tm_below_TCMB, interp_column(A2s_table, 0), interp_column(A2s_table, 2))
+    A2p = jnp.where(Tm_below_TCMB, interp_column(A2p_table, 1), interp_column(A2p_table, 3))
 
     """ Step 2: Obtain photoionization coefficients B2s, B2p from A2s, A2p via detailed balance. """
     # See equation (22) of arXiv:1006.1355 for detail. 
@@ -238,8 +235,10 @@ def effective_coefficients(TCMB, Tm, H, nH, x1s):
     # equation (C7) of arXiv:1006.1355, times c^3, dimensions of cm^3
     q = (2*jnp.pi*cnst.mu_e*TCMB / (2*jnp.pi*cnst.hbar)**2)**(3/2) / cnst.c**3
     
-    B2s = jnp.exp(E2/TCMB) * q * jnp.exp(map_coordinates(jnp.log(A2s_table[:, :, A2s_column]), [TCMB_index, NTM-1], order=1))
-    B2p = (1./3.)*jnp.exp(E2/TCMB) * q * jnp.exp(map_coordinates(jnp.log(A2p_table[:, :, A2p_column]), [TCMB_index, NTM-1], order=1))
+    # Eq. (22) of arXiv:1006.1355.
+    # Expressions are evaluated at TCMB=Tm, so just use the columns 0 and 1.
+    B2s = jnp.exp(E2/TCMB) * q * jnp.exp(map_coordinates(jnp.log(A2s_table[:, :, 0]), [TCMB_index, NTM-1], order=1))
+    B2p = (1./3.)*jnp.exp(E2/TCMB) * q * jnp.exp(map_coordinates(jnp.log(A2p_table[:, :, 1]), [TCMB_index, NTM-1], order=1))
 
     """ Step 3: Obtain 2p->2s transition rate by interpolating tabulated R, and 2s->2p rate via detailed balance. """ 
     R2p2s = jnp.exp(jnp.interp(jnp.log(TCMB), TR_axis, jnp.log(R_tab)))

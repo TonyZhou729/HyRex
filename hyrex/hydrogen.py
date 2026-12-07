@@ -690,12 +690,11 @@ class hydrogen_model(eqx.Module):
         H = recomb_inputs.H(lna)  
 
         C = recomb_functions.peebles_C(jnp.exp(-lna) - 1.0, xHII, H, nH, args)
-        alpha = recomb_functions.alpha_H(Tm)                     
-        beta  = recomb_functions.beta_H(Tm)                  
+        alpha = recomb_functions.alpha_H(Tm)
+        beta  = recomb_functions.beta_H(TCMB) # Eq. (2) of arXiv:1011.3758
 
-        # dxe/d(lna) = (1/H) * dxe/dt
-        dxe_dt = C * (beta * (1.0 - xe) - alpha * nH * xe**2)
-        dxe_dloga = dxe_dt / H
+        dxe_dt = C * (4.0 * beta * jnp.exp(-cnst.E21/TCMB) * (1.0 - xe) - alpha * nH * xe**2) # Eq. (10) of arXiv:1011.3758
+        dxe_dloga = dxe_dt / H # dxe/d(lna) = (1/H) * dxe/dt
 
         dTm_dloga = -2.0 * Tm + (recomb_functions.Gamma_compton(xe, TCMB, params['YHe']) / H) * (TCMB - Tm)
 
