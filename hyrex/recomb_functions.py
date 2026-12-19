@@ -1,6 +1,6 @@
 import numpy as np
 import jax.numpy as jnp
-from jax import config, pure_callback, devices, device_put
+from jax import config, pure_callback
 from jax.scipy.ndimage import map_coordinates
 from . import constants as cnst
 import os
@@ -13,10 +13,6 @@ R_tab     = jnp.array(np.loadtxt(file_dir+"/tabs/R_inf.dat"))
 #Tabulated values of 2s-2p transition rates to interpolate.
 alpha_tab = jnp.array(np.loadtxt(file_dir+"/tabs/Alpha_inf.dat"))
 
-# pin to CPU
-cpus = devices('cpu')
-R_tab = device_put(R_tab, device=cpus[0])
-alpha_tab = device_put(alpha_tab, device=cpus[0])
 
 # File handling and interpolating related constants.
 # Do not change these unless something about the tabulated files have changed.
