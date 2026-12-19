@@ -7,6 +7,7 @@ from diffrax import diffeqsolve, SaveAt, ODETerm, Kvaerno3, PIDController, Forwa
 from . import constants as cnst
 from . import recomb_functions
 from .array_with_padding import array_with_padding
+from .utils.root_finder import chord_root_finder
 config.update("jax_enable_x64", True)
 
 
@@ -67,7 +68,7 @@ class helium_model(eqx.Module):
         self.concrete_axis_size = jnp.zeros(Nsteps)
         self.adjoint = adjoint
 
-    def __call__(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def __call__(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(root_finder=chord_root_finder()),max_steps=1024):
         """
         Compute helium recombination history.
 
@@ -81,7 +82,7 @@ class helium_model(eqx.Module):
         atol : float, optional
             Absolute tolerance for ODE solver (default: 1e-9)
         solver : diffrax.Solver, optional
-            ODE solver instance (default: Kvaerno3())
+            ODE solver instance (default: Kvaerno3(root_finder=chord_root_finder()))
         max_steps : int, optional
             Maximum solver steps (default: 1024)
 
@@ -92,7 +93,7 @@ class helium_model(eqx.Module):
         """
         return self.get_helium_history(args, rtol, atol, solver, max_steps)
     
-    def get_helium_history(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def get_helium_history(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(root_finder=chord_root_finder()),max_steps=1024):
         """
         Compute complete helium recombination history through all phases.
 
@@ -109,7 +110,7 @@ class helium_model(eqx.Module):
         atol : float, optional
             Absolute tolerance for ODE solver (default: 1e-9)
         solver : diffrax.Solver, optional
-            ODE solver instance (default: Kvaerno3())
+            ODE solver instance (default: Kvaerno3(root_finder=chord_root_finder()))
         max_steps : int, optional
             Maximum solver steps (default: 1024)
 
@@ -137,7 +138,7 @@ class helium_model(eqx.Module):
         lna_4He_equil_post = lna_output_4He_equil_obj.concat(array_with_padding(lna_output_4He_postSaha))
 
         xe_output_4He_full, lna_output_4He_full = self.solve_HeII_full(
-            lna_4He_equil_post.lastval, xe_4He_equil_post.lastval, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=4096)
+            lna_4He_equil_post.lastval, xe_4He_equil_post.lastval, args, rtol=1e-6, atol=1e-9,solver=solver,max_steps=4096)
 
         xe_4He = xe_4He_equil_post.concat(array_with_padding(xe_output_4He_full))
         lna_4He = lna_4He_equil_post.concat(array_with_padding(lna_output_4He_full))
@@ -482,7 +483,7 @@ class helium_model(eqx.Module):
 
         return self.helium_dxHeIIdlna(xe, lna, args)
 
-    def solve_HeII_full(self, starting_lna, xe0, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def solve_HeII_full(self, starting_lna, xe0, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(root_finder=chord_root_finder()),max_steps=1024):
         """
         Solve full HeII recombination evolution.
 
@@ -503,7 +504,7 @@ class helium_model(eqx.Module):
         atol : float, optional
             Absolute tolerance (default: 1e-9)
         solver : diffrax.Solver, optional
-            ODE solver (default: Kvaerno3())
+            ODE solver (default: Kvaerno3(root_finder=chord_root_finder()))
         max_steps : int, optional
             Maximum steps (default: 1024)
 
