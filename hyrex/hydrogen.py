@@ -9,6 +9,7 @@ from diffrax import diffeqsolve, SaveAt, ODETerm, Tsit5, Kvaerno3, PIDController
 from . import constants as cnst
 from . import recomb_functions
 from .array_with_padding import array_with_padding
+from .utils.root_finder import chord_root_finder
 config.update("jax_enable_x64", True)
 
 import os
@@ -89,7 +90,7 @@ class hydrogen_model(eqx.Module):
         self.twog_redshift = twog_redshift
         self.adjoint = adjoint
 
-    def __call__(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def __call__(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(root_finder=chord_root_finder()),max_steps=1024):
         """
         Compute hydrogen recombination history.
 
@@ -103,7 +104,7 @@ class hydrogen_model(eqx.Module):
         atol : float, optional
             Absolute tolerance for ODE solver (default: 1e-9)
         solver : diffrax.Solver, optional
-            ODE solver instance (default: Kvaerno3())
+            ODE solver instance (default: Kvaerno3(root_finder=chord_root_finder()))
         max_steps : int, optional
             Maximum solver steps (default: 1024)
 
@@ -115,7 +116,7 @@ class hydrogen_model(eqx.Module):
         """
         return self.get_hydrogen_history(args, rtol, atol, solver, max_steps)
     
-    def get_hydrogen_history(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def get_hydrogen_history(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(root_finder=chord_root_finder()),max_steps=1024):
         """
         Compute complete hydrogen recombination history through all phases.
 
@@ -133,7 +134,7 @@ class hydrogen_model(eqx.Module):
         atol : float, optional
             Absolute tolerance for ODE solver (default: 1e-9)
         solver : diffrax.Solver, optional
-            ODE solver instance (default: Kvaerno3())
+            ODE solver instance (default: Kvaerno3(root_finder=chord_root_finder()))
         max_steps : int, optional
             Maximum solver steps (default: 1024)
 
@@ -312,7 +313,7 @@ class hydrogen_model(eqx.Module):
 
         return dxedlna
 
-    def solve_emla_twophoton(self, lna_axis_init, lna_axis_final, xe0, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=4096):
+    def solve_emla_twophoton(self, lna_axis_init, lna_axis_final, xe0, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(root_finder=chord_root_finder()),max_steps=4096):
         """
         Solve HYREC-2 EMLA evolution with two-photon processes.
 
@@ -335,7 +336,7 @@ class hydrogen_model(eqx.Module):
         atol : float, optional
             Absolute tolerance (default: 1e-9)
         solver : diffrax.Solver, optional
-            ODE solver (default: Kvaerno3())
+            ODE solver (default: Kvaerno3(root_finder=chord_root_finder()))
         max_steps : int, optional
             Maximum steps (default: 4096)
 
@@ -701,7 +702,7 @@ class hydrogen_model(eqx.Module):
 
         return jnp.array([dxe_dloga, dTm_dloga])
     
-    def solve_TLA(self, lna0, xe0, Tm0, args, rtol=1e-7, atol=1e-9, solver=Kvaerno3(), max_steps = 4096):
+    def solve_TLA(self, lna0, xe0, Tm0, args, rtol=1e-7, atol=1e-9, solver=Kvaerno3(root_finder=chord_root_finder()), max_steps = 4096):
         """
         Solve late-time TLA evolution.
 
@@ -724,7 +725,7 @@ class hydrogen_model(eqx.Module):
         atol : float, optional
             Absolute tolerance (default: 1e-9)
         solver : diffrax.Solver, optional
-            ODE solver (default: Tsit5())
+            ODE solver (default: Kvaerno3(root_finder=chord_root_finder()))
         max_steps : int, optional
             Maximum steps (default: 4096)
 

@@ -10,6 +10,7 @@ from .hydrogen import hydrogen_model
 from .helium import helium_model
 from .array_with_padding import array_with_padding
 from .interpolators import fast_interp
+from .utils.root_finder import chord_root_finder
 config.update("jax_enable_x64", True)
 
 
@@ -143,7 +144,7 @@ class recomb_model(eqx.Module):
 
         self.idx_4He_equil = jnp.where(self.lna_axis_full <= -jnp.log(self.He4equil_redshift))[0]
 
-    def __call__(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def __call__(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(root_finder=chord_root_finder()),max_steps=1024):
         """
         Compute complete recombination history.
 
@@ -157,7 +158,7 @@ class recomb_model(eqx.Module):
         atol : float, optional
             Absolute tolerance for ODE solver (default: 1e-9)
         solver : diffrax.Solver, optional
-            ODE solver instance (default: Kvaerno3())
+            ODE solver instance (default: Kvaerno3(root_finder=chord_root_finder()))
         max_steps : int, optional
             Maximum solver steps (default: 1024)
 
@@ -169,7 +170,7 @@ class recomb_model(eqx.Module):
         """
         return self.get_history(args, rtol, atol, solver, max_steps)
 
-    def get_history(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(),max_steps=1024):
+    def get_history(self, args, rtol=1e-6, atol=1e-9,solver=Kvaerno3(root_finder=chord_root_finder()),max_steps=1024):
         """
         Compute complete recombination history.
 
@@ -186,7 +187,7 @@ class recomb_model(eqx.Module):
         atol : float, optional
             Absolute tolerance for ODE solver (default: 1e-9)
         solver : diffrax.Solver, optional
-            ODE solver instance (default: Kvaerno3())
+            ODE solver instance (default: Kvaerno3(root_finder=chord_root_finder()))
         max_steps : int, optional
             Maximum solver steps (default: 1024)
 
@@ -201,7 +202,7 @@ class recomb_model(eqx.Module):
         recomb_inputs, params = args
         lna_axis_4Heequil  = self.lna_axis_full[self.idx_4He_equil]
 
-        xe_4He, lna_4He = helium_model(lna_axis_4Heequil, adjoint=self.adjoint)(args)
-        xe_full, lna_full, Tm, lna_Tm = hydrogen_model(xe_4He,lna_4He,-jnp.log(1+self.z1),lna_4He.lastval,self.twog_redshift, adjoint=self.adjoint)(args)
+        xe_4He, lna_4He = helium_model(lna_axis_4Heequil, adjoint=self.adjoint)(args, rtol, atol, solver, max_steps)
+        xe_full, lna_full, Tm, lna_Tm = hydrogen_model(xe_4He,lna_4He,-jnp.log(1+self.z1),lna_4He.lastval,self.twog_redshift, adjoint=self.adjoint)(args, rtol, atol, solver, max_steps)
 
         return (xe_full, lna_full, Tm, lna_Tm)
